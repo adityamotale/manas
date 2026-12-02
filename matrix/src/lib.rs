@@ -277,6 +277,31 @@ unsafe fn microkernel_4x8(
 #[target_feature(enable = "avx2", enable = "fma")]
 #[cfg(target_arch = "x86_64")]
 unsafe fn matmul_avx2_fma(m: usize, k: usize, n: usize, a: *const f64, b: *const f64, c: *mut f64) {
+    if (m <= 0x40 && k <= 0x40 && n <= 0x40)
+        || m.saturating_mul(k).saturating_mul(n) <= 0x40 * 0x40 * 0x40
+    {
+        unsafe { matmul_avx2_fma_small(m, k, n, a, b, c) };
+    } else {
+        unsafe { matmul_avx2_fma_blocked(m, k, n, a, b, c) };
+    }
+}
+
+/// Computes `c = a * b` for small `(m x k) * (k x n)` matrices directly without packing overhead
+///
+/// ## Safety
+///
+/// Caller must ensure AVX2 and FMA are supported, `a` has `m * k` elements, `b` has `k * n`
+/// elements, and `c` has `m * n` writable elements
+#[target_feature(enable = "avx2", enable = "fma")]
+#[cfg(target_arch = "x86_64")]
+unsafe fn matmul_avx2_fma_small(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: *const f64,
+    b: *const f64,
+    c: *mut f64,
+) {
     use std::arch::x86_64::*;
 
     let m_4 = m - (m % 4);
@@ -326,6 +351,231 @@ unsafe fn matmul_avx2_fma(m: usize, k: usize, n: usize, a: *const f64, b: *const
             }
         }
     }
+}
+
+/// Computes a 4*8 output tile of `C` using packed `a_panel` (kc x 4) and `b_panel` (kc x 8)
+///
+/// ## Safety
+///
+/// Caller must ensure AVX2 and FMA are supported, `a_panel` has `kc * 4` readable elements,
+/// `b_panel` has `kc * 8` readable elements, and `c` has `4` rows of `8` elements at `c_stride`
+#[target_feature(enable = "avx2", enable = "fma")]
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+unsafe fn microkernel_4x8_packed(
+    kc: usize,
+    a_panel: *const f64,
+    b_panel: *const f64,
+    c: *mut f64,
+    c_stride: usize,
+    zero_init: bool,
+) {
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let (mut c00, mut c01, mut c10, mut c11, mut c20, mut c21, mut c30, mut c31) = if zero_init
+        {
+            (
+                _mm256_setzero_pd(),
+                _mm256_setzero_pd(),
+                _mm256_setzero_pd(),
+                _mm256_setzero_pd(),
+                _mm256_setzero_pd(),
+                _mm256_setzero_pd(),
+                _mm256_setzero_pd(),
+                _mm256_setzero_pd(),
+            )
+        } else {
+            (
+                _mm256_loadu_pd(c),
+                _mm256_loadu_pd(c.add(4)),
+                _mm256_loadu_pd(c.add(c_stride)),
+                _mm256_loadu_pd(c.add(c_stride + 4)),
+                _mm256_loadu_pd(c.add(2 * c_stride)),
+                _mm256_loadu_pd(c.add(2 * c_stride + 4)),
+                _mm256_loadu_pd(c.add(3 * c_stride)),
+                _mm256_loadu_pd(c.add(3 * c_stride + 4)),
+            )
+        };
+
+        for p in 0..kc {
+            let b_ptr = b_panel.add(p * 8);
+            let b0 = _mm256_loadu_pd(b_ptr);
+            let b1 = _mm256_loadu_pd(b_ptr.add(4));
+
+            let a_ptr = a_panel.add(p * 4);
+            let a0 = _mm256_set1_pd(*a_ptr);
+            c00 = _mm256_fmadd_pd(a0, b0, c00);
+            c01 = _mm256_fmadd_pd(a0, b1, c01);
+
+            let a1 = _mm256_set1_pd(*a_ptr.add(1));
+            c10 = _mm256_fmadd_pd(a1, b0, c10);
+            c11 = _mm256_fmadd_pd(a1, b1, c11);
+
+            let a2 = _mm256_set1_pd(*a_ptr.add(2));
+            c20 = _mm256_fmadd_pd(a2, b0, c20);
+            c21 = _mm256_fmadd_pd(a2, b1, c21);
+
+            let a3 = _mm256_set1_pd(*a_ptr.add(3));
+            c30 = _mm256_fmadd_pd(a3, b0, c30);
+            c31 = _mm256_fmadd_pd(a3, b1, c31);
+        }
+
+        _mm256_storeu_pd(c, c00);
+        _mm256_storeu_pd(c.add(4), c01);
+        _mm256_storeu_pd(c.add(c_stride), c10);
+        _mm256_storeu_pd(c.add(c_stride + 4), c11);
+        _mm256_storeu_pd(c.add(2 * c_stride), c20);
+        _mm256_storeu_pd(c.add(2 * c_stride + 4), c21);
+        _mm256_storeu_pd(c.add(3 * c_stride), c30);
+        _mm256_storeu_pd(c.add(3 * c_stride + 4), c31);
+    }
+}
+
+/// Computes `c = a * b` for `(m x k) * (k x n)` using BLIS-style cache blocking and panel packing
+///
+/// ## Safety
+///
+/// Caller must ensure AVX2 and FMA are supported, `a` has `m * k` elements, `b` has `k * n`
+/// elements, and `c` has `m * n` writable elements
+#[target_feature(enable = "avx2", enable = "fma")]
+#[cfg(target_arch = "x86_64")]
+unsafe fn matmul_avx2_fma_blocked(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: *const f64,
+    b: *const f64,
+    c: *mut f64,
+) {
+    const MR: usize = 4;
+    const NR: usize = 8;
+    const MC: usize = 0x40;
+    const KC: usize = 0x80;
+    const NC: usize = 0x100;
+
+    thread_local! {
+        static A_PACK: std::cell::RefCell<Vec<f64>> = std::cell::RefCell::new(vec![0.0; MC * KC]);
+        static B_PACK: std::cell::RefCell<Vec<f64>> = std::cell::RefCell::new(vec![0.0; KC * NC]);
+    }
+
+    A_PACK.with(|a_cell| {
+        B_PACK.with(|b_cell| {
+            let mut a_pack = a_cell.borrow_mut();
+            let mut b_pack = b_cell.borrow_mut();
+
+            let a_pack_ptr = a_pack.as_mut_ptr();
+            let b_pack_ptr = b_pack.as_mut_ptr();
+
+            for jc in (0..n).step_by(NC) {
+                let nc = (n - jc).min(NC);
+
+                for pc in (0..k).step_by(KC) {
+                    let kc = (k - pc).min(KC);
+
+                    // Pack B[pc..pc+kc, jc..jc+nc] into consecutive kc x 8 row-major micro-panels
+                    for jr in (0..nc).step_by(NR) {
+                        let nr = (nc - jr).min(NR);
+                        let b_dst = unsafe { b_pack_ptr.add(jr * kc) };
+
+                        for p in 0..kc {
+                            let b_src = unsafe { b.add((pc + p) * n + (jc + jr)) };
+                            let dst_row = unsafe { b_dst.add(p * NR) };
+
+                            if nr == NR {
+                                unsafe { std::ptr::copy_nonoverlapping(b_src, dst_row, NR) };
+                            } else {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(b_src, dst_row, nr);
+
+                                    for col in nr..NR {
+                                        *dst_row.add(col) = 0.0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for ic in (0..m).step_by(MC) {
+                        let mc = (m - ic).min(MC);
+
+                        // Pack A[ic..ic+mc, pc..pc+kc] into consecutive kc x 4 column-major
+                        // micro-panels
+                        for ir in (0..mc).step_by(MR) {
+                            let mr = (mc - ir).min(MR);
+                            let a_dst = unsafe { a_pack_ptr.add(ir * kc) };
+
+                            for p in 0..kc {
+                                let dst_col = unsafe { a_dst.add(p * MR) };
+                                for r in 0..mr {
+                                    unsafe {
+                                        *dst_col.add(r) = *a.add((ic + ir + r) * k + (pc + p));
+                                    }
+                                }
+
+                                for r in mr..MR {
+                                    unsafe { *dst_col.add(r) = 0.0 };
+                                }
+                            }
+                        }
+
+                        for jr in (0..nc).step_by(NR) {
+                            let nr = (nc - jr).min(NR);
+                            let b_panel = unsafe { b_pack_ptr.add(jr * kc) };
+
+                            for ir in (0..mc).step_by(MR) {
+                                let mr = (mc - ir).min(MR);
+                                let a_panel = unsafe { a_pack_ptr.add(ir * kc) };
+                                let c_ptr = unsafe { c.add((ic + ir) * n + (jc + jr)) };
+
+                                if mr == MR && nr == NR {
+                                    unsafe {
+                                        microkernel_4x8_packed(
+                                            kc,
+                                            a_panel,
+                                            b_panel,
+                                            c_ptr,
+                                            n,
+                                            pc == 0,
+                                        );
+                                    }
+                                } else {
+                                    let mut c_tmp = [0.0f64; 32];
+                                    if pc > 0 {
+                                        for r in 0..mr {
+                                            for col in 0..nr {
+                                                c_tmp[r * NR + col] =
+                                                    unsafe { *c_ptr.add(r * n + col) };
+                                            }
+                                        }
+                                    }
+
+                                    unsafe {
+                                        microkernel_4x8_packed(
+                                            kc,
+                                            a_panel,
+                                            b_panel,
+                                            c_tmp.as_mut_ptr(),
+                                            NR,
+                                            pc == 0,
+                                        );
+                                    }
+
+                                    for r in 0..mr {
+                                        for col in 0..nr {
+                                            unsafe {
+                                                *c_ptr.add(r * n + col) = c_tmp[r * NR + col];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    });
 }
 
 #[cfg(test)]
@@ -520,6 +770,7 @@ mod tests {
 
     fn naive_matmul(lhs: &Matrix, rhs: &Matrix) -> Matrix {
         assert_eq!(lhs.cols, rhs.rows);
+
         let mut out = Matrix::zeros(lhs.rows, rhs.cols);
         for i in 0..lhs.rows {
             for k in 0..lhs.cols {
@@ -530,6 +781,7 @@ mod tests {
                 }
             }
         }
+
         out
     }
 
@@ -563,6 +815,10 @@ mod tests {
             (3, 3, 3),
             (7, 9, 11),
             (13, 17, 19),
+            // Large blocked shapes & edge remainders
+            (128, 128, 128),
+            (130, 131, 129),
+            (257, 130, 259),
         ];
 
         for &(m, k, n) in &shapes {
