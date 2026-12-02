@@ -1,5 +1,3 @@
-mod matrix;
-
 use matrix::Matrix;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -107,7 +105,6 @@ impl Mlp {
             db3,
         }
     }
-
 }
 
 struct Adam {
@@ -265,6 +262,7 @@ fn eval_dataset(mlp: &Mlp, data: &[Sample]) -> (f64, f64) {
 
     let mae = total_abs_err / data.len() as f64;
     let hit_rate = (hits as f64 / data.len() as f64) * 100.0;
+
     (mae, hit_rate)
 }
 
