@@ -108,17 +108,74 @@ impl Mlp {
         }
     }
 
-    fn sgd_step(&mut self, grads: &Gradients, lr: f64) {
-        for (p, g) in [
-            (&mut self.w1, &grads.dw1),
-            (&mut self.b1, &grads.db1),
-            (&mut self.w2, &grads.dw2),
-            (&mut self.b2, &grads.db2),
-            (&mut self.w3, &grads.dw3),
-            (&mut self.b3, &grads.db3),
+}
+
+struct Adam {
+    m_w1: Matrix,
+    v_w1: Matrix,
+    m_b1: Matrix,
+    v_b1: Matrix,
+    m_w2: Matrix,
+    v_w2: Matrix,
+    m_b2: Matrix,
+    v_b2: Matrix,
+    m_w3: Matrix,
+    v_w3: Matrix,
+    m_b3: Matrix,
+    v_b3: Matrix,
+    t: u64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+}
+
+impl Adam {
+    fn new(mlp: &Mlp, beta1: f64, beta2: f64, eps: f64) -> Self {
+        Self {
+            m_w1: Matrix::zeros(mlp.w1.rows, mlp.w1.cols),
+            v_w1: Matrix::zeros(mlp.w1.rows, mlp.w1.cols),
+            m_b1: Matrix::zeros(mlp.b1.rows, mlp.b1.cols),
+            v_b1: Matrix::zeros(mlp.b1.rows, mlp.b1.cols),
+            m_w2: Matrix::zeros(mlp.w2.rows, mlp.w2.cols),
+            v_w2: Matrix::zeros(mlp.w2.rows, mlp.w2.cols),
+            m_b2: Matrix::zeros(mlp.b2.rows, mlp.b2.cols),
+            v_b2: Matrix::zeros(mlp.b2.rows, mlp.b2.cols),
+            m_w3: Matrix::zeros(mlp.w3.rows, mlp.w3.cols),
+            v_w3: Matrix::zeros(mlp.w3.rows, mlp.w3.cols),
+            m_b3: Matrix::zeros(mlp.b3.rows, mlp.b3.cols),
+            v_b3: Matrix::zeros(mlp.b3.rows, mlp.b3.cols),
+            t: 0,
+            beta1,
+            beta2,
+            eps,
+        }
+    }
+
+    fn step(&mut self, mlp: &mut Mlp, grads: &Gradients, lr: f64) {
+        self.t += 1;
+        let beta1_corr = 1.0 - self.beta1.powi(self.t as i32);
+        let beta2_corr = 1.0 - self.beta2.powi(self.t as i32);
+
+        for (p, g, m, v) in [
+            (&mut mlp.w1, &grads.dw1, &mut self.m_w1, &mut self.v_w1),
+            (&mut mlp.b1, &grads.db1, &mut self.m_b1, &mut self.v_b1),
+            (&mut mlp.w2, &grads.dw2, &mut self.m_w2, &mut self.v_w2),
+            (&mut mlp.b2, &grads.db2, &mut self.m_b2, &mut self.v_b2),
+            (&mut mlp.w3, &grads.dw3, &mut self.m_w3, &mut self.v_w3),
+            (&mut mlp.b3, &grads.db3, &mut self.m_b3, &mut self.v_b3),
         ] {
-            for (w, dw) in p.data.iter_mut().zip(g.data.iter()) {
-                *w -= lr * dw;
+            for (((w, dw), m_val), v_val) in p
+                .data
+                .iter_mut()
+                .zip(g.data.iter())
+                .zip(m.data.iter_mut())
+                .zip(v.data.iter_mut())
+            {
+                *m_val = self.beta1 * *m_val + (1.0 - self.beta1) * dw;
+                *v_val = self.beta2 * *v_val + (1.0 - self.beta2) * dw * dw;
+                let m_hat = *m_val / beta1_corr;
+                let v_hat = *v_val / beta2_corr;
+                *w -= lr * m_hat / (v_hat.sqrt() + self.eps);
             }
         }
     }
@@ -190,13 +247,35 @@ fn raycast_hit(pred_deg: f64, raw_x: i32, raw_y: i32) -> bool {
     }
 }
 
+fn eval_dataset(mlp: &Mlp, data: &[Sample]) -> (f64, f64) {
+    let (x, _) = pack_batch(data);
+    let (_, _, y_hat) = mlp.forward(&x);
+
+    let mut hits = 0usize;
+    let mut total_abs_err = 0.0;
+
+    for (i, s) in data.iter().enumerate() {
+        let pred_deg = y_hat.get(0, i).clamp(-1.0, 1.0) * 90.0 + 90.0;
+        total_abs_err += (pred_deg - s.true_deg).abs();
+
+        if raycast_hit(pred_deg, s.raw_x, s.raw_y) {
+            hits += 1;
+        }
+    }
+
+    let mae = total_abs_err / data.len() as f64;
+    let hit_rate = (hits as f64 / data.len() as f64) * 100.0;
+    (mae, hit_rate)
+}
+
 fn main() {
     let mut rng = StdRng::seed_from_u64(0x2A);
     let (mut train_data, test_data) = generate_dataset(&mut rng);
 
     let mut mlp = Mlp::new(&mut rng);
+    let mut adam = Adam::new(&mlp, 0.9, 0.999, 1e-8);
 
-    let lr = 0.05;
+    let mut lr = 0.01;
     let epochs = 0x01F4;
     let batch_size = 0x20;
 
@@ -213,40 +292,31 @@ fn main() {
             epoch_loss += Mlp::half_mse(&y_hat, &y);
             let grads = mlp.backward(&x, &y, &a1, &a2, &y_hat);
 
-            mlp.sgd_step(&grads, lr);
+            adam.step(&mut mlp, &grads, lr);
             batch_count += 1;
         }
 
         if epoch % 0x32 == 0 {
             println!(
-                "Epoch {:3}/{} | Loss: {:.6}",
+                "Epoch {:3}/{} | Loss: {:.6} | LR: {:.6}",
                 epoch,
                 epochs,
-                epoch_loss / batch_count as f64
+                epoch_loss / batch_count as f64,
+                lr
             );
         }
-    }
 
-    let (test_x, _) = pack_batch(&test_data);
-    let (_, _, test_y_hat) = mlp.forward(&test_x);
-
-    let mut hits = 0usize;
-    let mut total_abs_err = 0.0;
-
-    for (i, s) in test_data.iter().enumerate() {
-        let pred_deg = test_y_hat.get(0, i).clamp(-1.0, 1.0) * 90.0 + 90.0;
-        total_abs_err += (pred_deg - s.true_deg).abs();
-
-        if raycast_hit(pred_deg, s.raw_x, s.raw_y) {
-            hits += 1;
+        if epoch % 0x64 == 0 && epoch < epochs {
+            lr *= 0.5;
         }
     }
 
-    let mae = total_abs_err / test_data.len() as f64;
-    let hit_rate = (hits as f64 / test_data.len() as f64) * 100.0;
+    let (train_mae, _) = eval_dataset(&mlp, &train_data);
+    let (test_mae, test_hit_rate) = eval_dataset(&mlp, &test_data);
 
-    println!("Test MAE (degrees): {:.4}", mae);
-    println!("Test 1x1 Box Hit Rate: {:.2}%", hit_rate);
+    println!("Train MAE (degrees): {:.4}", train_mae);
+    println!("Test MAE (degrees): {:.4}", test_mae);
+    println!("Test 1x1 Box Hit Rate: {:.2}%", test_hit_rate);
 }
 
 #[cfg(test)]
