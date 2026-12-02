@@ -540,7 +540,7 @@ unsafe fn matmul_avx2_fma_blocked(
                                         );
                                     }
                                 } else {
-                                    let mut c_tmp = [0.0f64; 32];
+                                    let mut c_tmp = [0.0f64; 0x20];
                                     if pc > 0 {
                                         for r in 0..mr {
                                             for col in 0..nr {
@@ -788,7 +788,7 @@ mod tests {
     #[test]
     fn test_matmul_matches_naive_reference() {
         let shapes = [
-            (7, 11, 5), // rectangular
+            (7, 0x0B, 5), // rectangular
             (1, 9, 6),  // 1xN * NxM
             (6, 9, 1),  // MxN * Nx1
             (1, 8, 1),  // 1xN * Nx1
@@ -800,25 +800,25 @@ mod tests {
             (0, 0, 0),  // all zero
             // Exact multiples
             (4, 5, 8),
-            (16, 16, 32),
-            (16, 32, 16),
+            (0x10, 0x10, 0x20),
+            (0x10, 0x20, 0x10),
             // Row remainders
-            (1, 16, 32),
-            (3, 7, 16),
+            (1, 0x10, 0x20),
+            (3, 7, 0x10),
             (5, 4, 8),
             // Col remainders
             (4, 5, 1),
             (4, 5, 7),
-            (8, 6, 13),
+            (8, 6, 0x0D),
             // Both remainders
             (1, 1, 1),
             (3, 3, 3),
-            (7, 9, 11),
-            (13, 17, 19),
+            (7, 9, 0x0B),
+            (0x0D, 0x11, 0x13),
             // Large blocked shapes & edge remainders
-            (128, 128, 128),
-            (130, 131, 129),
-            (257, 130, 259),
+            (0x80, 0x80, 0x80),
+            (0x82, 0x83, 0x81),
+            (0x101, 0x82, 0x103),
         ];
 
         for &(m, k, n) in &shapes {
