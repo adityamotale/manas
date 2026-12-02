@@ -56,11 +56,35 @@ impl Matrix {
             "out data length mismatch"
         );
 
-        out.data.fill(0.0);
-
-        if self.rows == 0 || self.cols == 0 || rhs.cols == 0 {
+        if self.rows == 0 || rhs.cols == 0 {
             return;
         }
+
+        if self.cols == 0 {
+            out.data.fill(0.0);
+            return;
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Dimensions and slice lengths were asserted above; AVX2 and FMA were checked
+            // at runtime
+            unsafe {
+                matmul_avx2_fma(
+                    self.rows,
+                    self.cols,
+                    rhs.cols,
+                    self.data.as_ptr(),
+                    rhs.data.as_ptr(),
+                    out.data.as_mut_ptr(),
+                );
+            }
+
+            return;
+        }
+
+        out.data.fill(0.0);
 
         for (a_row, c_row) in self
             .data
@@ -178,6 +202,129 @@ impl Matrix {
     pub fn map<F: Fn(f64) -> f64>(&self, f: F) -> Matrix {
         let data = self.data.iter().map(|&x| f(x)).collect();
         Matrix::from_vec(self.rows, self.cols, data)
+    }
+}
+
+/// Computes a 4*8 output tile of `C = A * B` using AVX2 + FMA registers
+///
+/// ## Safety
+///
+/// Caller must ensure AVX2 and FMA are supported, and that `a`, `b`, `c` are valid for reads/writes
+/// across `k_len` steps with the given strides
+#[target_feature(enable = "avx2", enable = "fma")]
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn microkernel_4x8(
+    k_len: usize,
+    a: *const f64,
+    a_stride: usize,
+    b: *const f64,
+    b_stride: usize,
+    c: *mut f64,
+    c_stride: usize,
+) {
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let mut c00 = _mm256_setzero_pd();
+        let mut c01 = _mm256_setzero_pd();
+        let mut c10 = _mm256_setzero_pd();
+        let mut c11 = _mm256_setzero_pd();
+        let mut c20 = _mm256_setzero_pd();
+        let mut c21 = _mm256_setzero_pd();
+        let mut c30 = _mm256_setzero_pd();
+        let mut c31 = _mm256_setzero_pd();
+
+        for kk in 0..k_len {
+            let b_ptr = b.add(kk * b_stride);
+            let b0 = _mm256_loadu_pd(b_ptr);
+            let b1 = _mm256_loadu_pd(b_ptr.add(4));
+
+            let a0 = _mm256_set1_pd(*a.add(kk));
+            c00 = _mm256_fmadd_pd(a0, b0, c00);
+            c01 = _mm256_fmadd_pd(a0, b1, c01);
+
+            let a1 = _mm256_set1_pd(*a.add(a_stride + kk));
+            c10 = _mm256_fmadd_pd(a1, b0, c10);
+            c11 = _mm256_fmadd_pd(a1, b1, c11);
+
+            let a2 = _mm256_set1_pd(*a.add(2 * a_stride + kk));
+            c20 = _mm256_fmadd_pd(a2, b0, c20);
+            c21 = _mm256_fmadd_pd(a2, b1, c21);
+
+            let a3 = _mm256_set1_pd(*a.add(3 * a_stride + kk));
+            c30 = _mm256_fmadd_pd(a3, b0, c30);
+            c31 = _mm256_fmadd_pd(a3, b1, c31);
+        }
+
+        _mm256_storeu_pd(c, c00);
+        _mm256_storeu_pd(c.add(4), c01);
+        _mm256_storeu_pd(c.add(c_stride), c10);
+        _mm256_storeu_pd(c.add(c_stride + 4), c11);
+        _mm256_storeu_pd(c.add(2 * c_stride), c20);
+        _mm256_storeu_pd(c.add(2 * c_stride + 4), c21);
+        _mm256_storeu_pd(c.add(3 * c_stride), c30);
+        _mm256_storeu_pd(c.add(3 * c_stride + 4), c31);
+    }
+}
+
+/// Computes `c = a * b` for `(m x k) * (k x n)` using AVX2 + FMA register blocking
+///
+/// ## Safety
+///
+/// Caller must ensure AVX2 and FMA are supported, `a` has `m * k` elements, `b` has `k * n`
+/// elements, and `c` has `m * n` writable elements
+#[target_feature(enable = "avx2", enable = "fma")]
+#[cfg(target_arch = "x86_64")]
+unsafe fn matmul_avx2_fma(m: usize, k: usize, n: usize, a: *const f64, b: *const f64, c: *mut f64) {
+    use std::arch::x86_64::*;
+
+    let m_4 = m - (m % 4);
+    let n_8 = n - (n % 8);
+
+    unsafe {
+        // Main 4x8 tiled region.
+        for i in (0..m_4).step_by(4) {
+            for j in (0..n_8).step_by(8) {
+                microkernel_4x8(k, a.add(i * k), k, b.add(j), n, c.add(i * n + j), n);
+            }
+        }
+
+        // Row remainder 1x8 region.
+        for i in m_4..m {
+            for j in (0..n_8).step_by(8) {
+                let mut c0 = _mm256_setzero_pd();
+                let mut c1 = _mm256_setzero_pd();
+
+                let a_row = a.add(i * k);
+                for kk in 0..k {
+                    let ar = _mm256_set1_pd(*a_row.add(kk));
+                    let b_ptr = b.add(kk * n + j);
+
+                    let b0 = _mm256_loadu_pd(b_ptr);
+                    let b1 = _mm256_loadu_pd(b_ptr.add(4));
+
+                    c0 = _mm256_fmadd_pd(ar, b0, c0);
+                    c1 = _mm256_fmadd_pd(ar, b1, c1);
+                }
+
+                let c_ptr = c.add(i * n + j);
+                _mm256_storeu_pd(c_ptr, c0);
+                _mm256_storeu_pd(c_ptr.add(4), c1);
+            }
+        }
+
+        // Column remainder scalar FMA region
+        for i in 0..m {
+            for j in n_8..n {
+                let mut acc = 0.0;
+                for kk in 0..k {
+                    acc = (*a.add(i * k + kk)).mul_add(*b.add(kk * n + j), acc);
+                }
+
+                *c.add(i * n + j) = acc;
+            }
+        }
     }
 }
 
@@ -396,8 +543,26 @@ mod tests {
             (8, 1, 5),  // Nx1 * 1xM
             (0, 4, 3),  // empty lhs rows
             (3, 0, 4),  // empty inner dim
+            (4, 0, 8),  // empty inner dim with non-empty out
             (3, 4, 0),  // empty rhs cols
             (0, 0, 0),  // all zero
+            // Exact multiples
+            (4, 5, 8),
+            (16, 16, 32),
+            (16, 32, 16),
+            // Row remainders
+            (1, 16, 32),
+            (3, 7, 16),
+            (5, 4, 8),
+            // Col remainders
+            (4, 5, 1),
+            (4, 5, 7),
+            (8, 6, 13),
+            // Both remainders
+            (1, 1, 1),
+            (3, 3, 3),
+            (7, 9, 11),
+            (13, 17, 19),
         ];
 
         for &(m, k, n) in &shapes {
