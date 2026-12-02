@@ -7,11 +7,7 @@ pub struct Matrix {
 
 impl Matrix {
     pub fn zeros(rows: usize, cols: usize) -> Self {
-        Self {
-            rows,
-            cols,
-            data: vec![0.0; rows * cols],
-        }
+        Self { rows, cols, data: vec![0.0; rows * cols] }
     }
 
     pub fn from_vec(rows: usize, cols: usize, data: Vec<f64>) -> Self {
@@ -40,21 +36,9 @@ impl Matrix {
             "matmul dimension mismatch: ({}x{}) * ({}x{})",
             self.rows, self.cols, rhs.rows, rhs.cols
         );
-        assert_eq!(
-            self.data.len(),
-            self.rows * self.cols,
-            "lhs data length mismatch"
-        );
-        assert_eq!(
-            rhs.data.len(),
-            rhs.rows * rhs.cols,
-            "rhs data length mismatch"
-        );
-        assert_eq!(
-            out.data.len(),
-            out.rows * out.cols,
-            "out data length mismatch"
-        );
+        assert_eq!(self.data.len(), self.rows * self.cols, "lhs data length mismatch");
+        assert_eq!(rhs.data.len(), rhs.rows * rhs.cols, "rhs data length mismatch");
+        assert_eq!(out.data.len(), out.rows * out.cols, "out data length mismatch");
 
         if self.rows == 0 || rhs.cols == 0 {
             return;
@@ -86,10 +70,8 @@ impl Matrix {
 
         out.data.fill(0.0);
 
-        for (a_row, c_row) in self
-            .data
-            .chunks_exact(self.cols)
-            .zip(out.data.chunks_exact_mut(rhs.cols))
+        for (a_row, c_row) in
+            self.data.chunks_exact(self.cols).zip(out.data.chunks_exact_mut(rhs.cols))
         {
             for (&a, b_row) in a_row.iter().zip(rhs.data.chunks_exact(rhs.cols)) {
                 for (c, &b) in c_row.iter_mut().zip(b_row.iter()) {
@@ -129,12 +111,7 @@ impl Matrix {
         assert_eq!(self.rows, rhs.rows, "add row mismatch");
         assert_eq!(self.cols, rhs.cols, "add col mismatch");
 
-        let data = self
-            .data
-            .iter()
-            .zip(rhs.data.iter())
-            .map(|(a, b)| a + b)
-            .collect();
+        let data = self.data.iter().zip(rhs.data.iter()).map(|(a, b)| a + b).collect();
 
         Matrix::from_vec(self.rows, self.cols, data)
     }
@@ -144,12 +121,7 @@ impl Matrix {
         assert_eq!(self.rows, rhs.rows, "sub row mismatch");
         assert_eq!(self.cols, rhs.cols, "sub col mismatch");
 
-        let data = self
-            .data
-            .iter()
-            .zip(rhs.data.iter())
-            .map(|(a, b)| a - b)
-            .collect();
+        let data = self.data.iter().zip(rhs.data.iter()).map(|(a, b)| a - b).collect();
 
         Matrix::from_vec(self.rows, self.cols, data)
     }
@@ -159,12 +131,7 @@ impl Matrix {
         assert_eq!(self.rows, rhs.rows, "hadamard row mismatch");
         assert_eq!(self.cols, rhs.cols, "hadamard col mismatch");
 
-        let data = self
-            .data
-            .iter()
-            .zip(rhs.data.iter())
-            .map(|(a, b)| a * b)
-            .collect();
+        let data = self.data.iter().zip(rhs.data.iter()).map(|(a, b)| a * b).collect();
 
         Matrix::from_vec(self.rows, self.cols, data)
     }
@@ -623,10 +590,7 @@ mod tests {
     fn test_matmul_rectangular_and_identity() {
         let a = Matrix::from_vec(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         let b = Matrix::from_vec(3, 2, vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
-        assert_eq!(
-            a.matmul(&b),
-            Matrix::from_vec(2, 2, vec![58.0, 64.0, 139.0, 154.0])
-        );
+        assert_eq!(a.matmul(&b), Matrix::from_vec(2, 2, vec![58.0, 64.0, 139.0, 154.0]));
 
         let id3 = Matrix::from_vec(3, 3, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
         assert_eq!(a.matmul(&id3), a);
@@ -648,17 +612,11 @@ mod tests {
     fn test_transpose() {
         let a = Matrix::from_vec(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         let t = a.transpose();
-        assert_eq!(
-            t,
-            Matrix::from_vec(3, 2, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0])
-        );
+        assert_eq!(t, Matrix::from_vec(3, 2, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]));
         assert_eq!(t.transpose(), a);
 
         let row = Matrix::from_vec(1, 3, vec![1.0, -2.0, 3.5]);
-        assert_eq!(
-            row.transpose(),
-            Matrix::from_vec(3, 1, vec![1.0, -2.0, 3.5])
-        );
+        assert_eq!(row.transpose(), Matrix::from_vec(3, 1, vec![1.0, -2.0, 3.5]));
     }
 
     #[test]
@@ -667,15 +625,9 @@ mod tests {
         let b = Matrix::from_vec(2, 2, vec![3.0, 2.0, -1.5, 2.0]);
 
         assert_eq!(a.add(&b), Matrix::from_vec(2, 2, vec![4.0, 0.0, -1.5, 6.5]));
-        assert_eq!(
-            a.sub(&b),
-            Matrix::from_vec(2, 2, vec![-2.0, -4.0, 1.5, 2.5])
-        );
+        assert_eq!(a.sub(&b), Matrix::from_vec(2, 2, vec![-2.0, -4.0, 1.5, 2.5]));
         assert_eq!(a.sub(&a), Matrix::zeros(2, 2));
-        assert_eq!(
-            a.hadamard(&b),
-            Matrix::from_vec(2, 2, vec![3.0, -4.0, 0.0, 9.0])
-        );
+        assert_eq!(a.hadamard(&b), Matrix::from_vec(2, 2, vec![3.0, -4.0, 0.0, 9.0]));
     }
 
     #[test]
@@ -724,10 +676,7 @@ mod tests {
         );
 
         let single_col = Matrix::from_vec(2, 1, vec![1.5, 2.5]);
-        assert_eq!(
-            single_col.add_col_broadcast(&bias),
-            Matrix::from_vec(2, 1, vec![11.5, -2.5])
-        );
+        assert_eq!(single_col.add_col_broadcast(&bias), Matrix::from_vec(2, 1, vec![11.5, -2.5]));
     }
 
     #[test]
@@ -757,10 +706,7 @@ mod tests {
     #[test]
     fn test_map() {
         let a = Matrix::from_vec(2, 2, vec![-2.0, 0.0, 1.0, 3.0]);
-        assert_eq!(
-            a.map(|x| x * x),
-            Matrix::from_vec(2, 2, vec![4.0, 0.0, 1.0, 9.0])
-        );
+        assert_eq!(a.map(|x| x * x), Matrix::from_vec(2, 2, vec![4.0, 0.0, 1.0, 9.0]));
         let mapped_tanh = a.map(f64::tanh);
         assert_eq!(mapped_tanh.rows, 2);
         assert_eq!(mapped_tanh.cols, 2);
@@ -789,15 +735,15 @@ mod tests {
     fn test_matmul_matches_naive_reference() {
         let shapes = [
             (7, 0x0B, 5), // rectangular
-            (1, 9, 6),  // 1xN * NxM
-            (6, 9, 1),  // MxN * Nx1
-            (1, 8, 1),  // 1xN * Nx1
-            (8, 1, 5),  // Nx1 * 1xM
-            (0, 4, 3),  // empty lhs rows
-            (3, 0, 4),  // empty inner dim
-            (4, 0, 8),  // empty inner dim with non-empty out
-            (3, 4, 0),  // empty rhs cols
-            (0, 0, 0),  // all zero
+            (1, 9, 6),    // 1xN * NxM
+            (6, 9, 1),    // MxN * Nx1
+            (1, 8, 1),    // 1xN * Nx1
+            (8, 1, 5),    // Nx1 * 1xM
+            (0, 4, 3),    // empty lhs rows
+            (3, 0, 4),    // empty inner dim
+            (4, 0, 8),    // empty inner dim with non-empty out
+            (3, 4, 0),    // empty rhs cols
+            (0, 0, 0),    // all zero
             // Exact multiples
             (4, 5, 8),
             (0x10, 0x10, 0x20),
@@ -822,12 +768,10 @@ mod tests {
         ];
 
         for &(m, k, n) in &shapes {
-            let a_data: Vec<f64> = (0..m * k)
-                .map(|idx| ((idx as f64) * 0.37).sin() * 2.5)
-                .collect();
-            let b_data: Vec<f64> = (0..k * n)
-                .map(|idx| ((idx as f64) * 0.53).cos() * 1.75)
-                .collect();
+            let a_data: Vec<f64> =
+                (0..m * k).map(|idx| ((idx as f64) * 0.37).sin() * 2.5).collect();
+            let b_data: Vec<f64> =
+                (0..k * n).map(|idx| ((idx as f64) * 0.53).cos() * 1.75).collect();
             let a = Matrix::from_vec(m, k, a_data);
             let b = Matrix::from_vec(k, n, b_data);
 

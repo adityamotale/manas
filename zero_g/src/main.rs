@@ -96,14 +96,7 @@ impl Mlp {
         let dw1 = dz1.matmul(&x.transpose()).map(|v| v / n);
         let db1 = dz1.sum_cols().map(|v| v / n);
 
-        Gradients {
-            dw1,
-            db1,
-            dw2,
-            db2,
-            dw3,
-            db3,
-        }
+        Gradients { dw1, db1, dw2, db2, dw3, db3 }
     }
 }
 
@@ -161,12 +154,8 @@ impl Adam {
             (&mut mlp.w3, &grads.dw3, &mut self.m_w3, &mut self.v_w3),
             (&mut mlp.b3, &grads.db3, &mut self.m_b3, &mut self.v_b3),
         ] {
-            for (((w, dw), m_val), v_val) in p
-                .data
-                .iter_mut()
-                .zip(g.data.iter())
-                .zip(m.data.iter_mut())
-                .zip(v.data.iter_mut())
+            for (((w, dw), m_val), v_val) in
+                p.data.iter_mut().zip(g.data.iter()).zip(m.data.iter_mut()).zip(v.data.iter_mut())
             {
                 *m_val = self.beta1 * *m_val + (1.0 - self.beta1) * dw;
                 *v_val = self.beta2 * *v_val + (1.0 - self.beta2) * dw * dw;
@@ -189,14 +178,7 @@ fn generate_dataset(rng: &mut StdRng) -> (Vec<Sample>, Vec<Sample>) {
         let x2 = (raw_y as f64 / 90.0) - 1.0;
         let y_true = (true_deg - 90.0) / 90.0;
 
-        samples.push(Sample {
-            raw_x,
-            raw_y,
-            true_deg,
-            x1,
-            x2,
-            y_true,
-        });
+        samples.push(Sample { raw_x, raw_y, true_deg, x1, x2, y_true });
     }
 
     let test_data = samples.split_off(0x12C0);
@@ -364,16 +346,8 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x2A);
         let mut mlp = Mlp::new(&mut rng);
         // Non-zero initial biases to also test bias sensitivity cleanly.
-        mlp.b1 = Matrix::from_vec(
-            0x10,
-            1,
-            (0..0x10).map(|i| (i as f64 - 7.5) * 0.05).collect(),
-        );
-        mlp.b2 = Matrix::from_vec(
-            0x10,
-            1,
-            (0..0x10).map(|i| (7.5 - i as f64) * 0.04).collect(),
-        );
+        mlp.b1 = Matrix::from_vec(0x10, 1, (0..0x10).map(|i| (i as f64 - 7.5) * 0.05).collect());
+        mlp.b2 = Matrix::from_vec(0x10, 1, (0..0x10).map(|i| (7.5 - i as f64) * 0.04).collect());
         mlp.b3 = Matrix::from_vec(1, 1, vec![0.12]);
 
         let x = Matrix::from_vec(2, 4, vec![-0.5, 0.2, 0.8, -0.1, 0.3, -0.7, 0.4, 0.9]);

@@ -3,9 +3,7 @@ use matrix::Matrix;
 use std::hint::black_box;
 
 fn make_matrix(rows: usize, cols: usize, seed: f64) -> Matrix {
-    let data = (0..rows * cols)
-        .map(|i| ((i as f64) * 0.13 + seed).sin())
-        .collect();
+    let data = (0..rows * cols).map(|i| ((i as f64) * 0.13 + seed).sin()).collect();
     Matrix::from_vec(rows, cols, data)
 }
 
