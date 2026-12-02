@@ -31,8 +31,51 @@ impl Matrix {
         self.data[r * self.cols + c] = val;
     }
 
+    pub fn matmul_into(&self, rhs: &Matrix, out: &mut Matrix) {
+        // sanity checks
+        assert_eq!(out.cols, rhs.cols, "matmul output col mismatch");
+        assert_eq!(out.rows, self.rows, "matmul output row mismatch");
+        assert_eq!(
+            self.cols, rhs.rows,
+            "matmul dimension mismatch: ({}x{}) * ({}x{})",
+            self.rows, self.cols, rhs.rows, rhs.cols
+        );
+        assert_eq!(
+            self.data.len(),
+            self.rows * self.cols,
+            "lhs data length mismatch"
+        );
+        assert_eq!(
+            rhs.data.len(),
+            rhs.rows * rhs.cols,
+            "rhs data length mismatch"
+        );
+        assert_eq!(
+            out.data.len(),
+            out.rows * out.cols,
+            "out data length mismatch"
+        );
+
+        out.data.fill(0.0);
+
+        if self.rows == 0 || self.cols == 0 || rhs.cols == 0 {
+            return;
+        }
+
+        for (a_row, c_row) in self
+            .data
+            .chunks_exact(self.cols)
+            .zip(out.data.chunks_exact_mut(rhs.cols))
+        {
+            for (&a, b_row) in a_row.iter().zip(rhs.data.chunks_exact(rhs.cols)) {
+                for (c, &b) in c_row.iter_mut().zip(b_row.iter()) {
+                    *c += a * b;
+                }
+            }
+        }
+    }
+
     pub fn matmul(&self, rhs: &Matrix) -> Matrix {
-        // sanity check
         assert_eq!(
             self.cols, rhs.rows,
             "matmul dimension mismatch: ({}x{}) * ({}x{})",
@@ -40,15 +83,7 @@ impl Matrix {
         );
 
         let mut out = Matrix::zeros(self.rows, rhs.cols);
-        for i in 0..self.rows {
-            for k in 0..self.cols {
-                let a = self.get(i, k);
-                for j in 0..rhs.cols {
-                    let idx = i * rhs.cols + j;
-                    out.data[idx] += a * rhs.get(k, j);
-                }
-            }
-        }
+        self.matmul_into(rhs, &mut out);
 
         out
     }
@@ -334,5 +369,66 @@ mod tests {
         assert_eq!(mapped_tanh.cols, 2);
         assert!((mapped_tanh.get(0, 1) - 0.0).abs() < 1e-12);
         assert!((mapped_tanh.get(1, 0) - 1.0_f64.tanh()).abs() < 1e-12);
+    }
+
+    fn naive_matmul(lhs: &Matrix, rhs: &Matrix) -> Matrix {
+        assert_eq!(lhs.cols, rhs.rows);
+        let mut out = Matrix::zeros(lhs.rows, rhs.cols);
+        for i in 0..lhs.rows {
+            for k in 0..lhs.cols {
+                let a = lhs.get(i, k);
+                for j in 0..rhs.cols {
+                    let idx = i * rhs.cols + j;
+                    out.data[idx] += a * rhs.get(k, j);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_matmul_matches_naive_reference() {
+        let shapes = [
+            (7, 11, 5), // rectangular
+            (1, 9, 6),  // 1xN * NxM
+            (6, 9, 1),  // MxN * Nx1
+            (1, 8, 1),  // 1xN * Nx1
+            (8, 1, 5),  // Nx1 * 1xM
+            (0, 4, 3),  // empty lhs rows
+            (3, 0, 4),  // empty inner dim
+            (3, 4, 0),  // empty rhs cols
+            (0, 0, 0),  // all zero
+        ];
+
+        for &(m, k, n) in &shapes {
+            let a_data: Vec<f64> = (0..m * k)
+                .map(|idx| ((idx as f64) * 0.37).sin() * 2.5)
+                .collect();
+            let b_data: Vec<f64> = (0..k * n)
+                .map(|idx| ((idx as f64) * 0.53).cos() * 1.75)
+                .collect();
+            let a = Matrix::from_vec(m, k, a_data);
+            let b = Matrix::from_vec(k, n, b_data);
+
+            let expected = naive_matmul(&a, &b);
+            let actual = a.matmul(&b);
+            assert_eq!(actual.rows, expected.rows);
+            assert_eq!(actual.cols, expected.cols);
+            for (act, exp) in actual.data.iter().zip(expected.data.iter()) {
+                assert!(
+                    (act - exp).abs() < 1e-12,
+                    "shape ({m}, {k}, {n}): actual={act}, expected={exp}"
+                );
+            }
+
+            let mut reused = Matrix::from_vec(m, n, vec![999.0; m * n]);
+            a.matmul_into(&b, &mut reused);
+            for (act, exp) in reused.data.iter().zip(expected.data.iter()) {
+                assert!(
+                    (act - exp).abs() < 1e-12,
+                    "matmul_into shape ({m}, {k}, {n}): actual={act}, expected={exp}"
+                );
+            }
+        }
     }
 }
