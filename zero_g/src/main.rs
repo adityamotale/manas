@@ -3,6 +3,7 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
 use std::f64::consts::PI;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 struct Sample {
@@ -71,6 +72,7 @@ struct Mlp {
     b3: Matrix,
 }
 
+#[cfg(test)]
 struct Gradients {
     dw1: Matrix,
     db1: Matrix,
@@ -123,6 +125,7 @@ impl Mlp {
         (a1, a2, y_hat)
     }
 
+    #[cfg(test)]
     fn half_mse(y_hat: &Matrix, y: &Matrix, weights: &Matrix) -> f64 {
         let diff = y_hat.sub(y);
         let sq_sum: f64 =
@@ -131,6 +134,7 @@ impl Mlp {
         sq_sum / (2.0 * y.cols as f64)
     }
 
+    #[cfg(test)]
     fn backward(
         &self,
         x: &Matrix,
@@ -159,19 +163,181 @@ impl Mlp {
         Gradients { dw1, db1, dw2, db2, dw3, db3 }
     }
 
-    fn sgd_step(&mut self, grads: &Gradients, lr: f64) {
+    fn sgd_step_slices(&mut self, dw1: &Matrix, db1: &Matrix, dw2: &Matrix, db2: &Matrix, dw3: &Matrix, db3: &Matrix, lr: f64) {
         for (p, g) in [
-            (&mut self.w1, &grads.dw1),
-            (&mut self.b1, &grads.db1),
-            (&mut self.w2, &grads.dw2),
-            (&mut self.b2, &grads.db2),
-            (&mut self.w3, &grads.dw3),
-            (&mut self.b3, &grads.db3),
+            (&mut self.w1, dw1),
+            (&mut self.b1, db1),
+            (&mut self.w2, dw2),
+            (&mut self.b2, db2),
+            (&mut self.w3, dw3),
+            (&mut self.b3, db3),
         ] {
             for (w, dw) in p.data.iter_mut().zip(g.data.iter()) {
                 *w -= lr * dw;
             }
         }
+    }
+}
+
+struct TrainWorkspace {
+    x: Matrix,
+    y: Matrix,
+    weights: Matrix,
+    a1: Matrix,
+    a2: Matrix,
+    y_hat: Matrix,
+    dz3: Matrix,
+    dw3: Matrix,
+    db3: Matrix,
+    dz2: Matrix,
+    dw2: Matrix,
+    db2: Matrix,
+    dz1: Matrix,
+    dw1: Matrix,
+    db1: Matrix,
+    a2_t: Matrix,
+    a1_t: Matrix,
+    x_t: Matrix,
+    w3_t: Matrix,
+    w2_t: Matrix,
+}
+
+fn add_bias_tanh(mat: &mut Matrix, bias: &Matrix) {
+    let cols = mat.cols;
+    for (r, row) in mat.data.chunks_exact_mut(cols).enumerate() {
+        let b = bias.data[r];
+        for v in row.iter_mut() {
+            *v = (*v + b).tanh();
+        }
+    }
+}
+
+fn add_bias(mat: &mut Matrix, bias: &Matrix) {
+    let cols = mat.cols;
+    for (r, row) in mat.data.chunks_exact_mut(cols).enumerate() {
+        let b = bias.data[r];
+        for v in row.iter_mut() {
+            *v += b;
+        }
+    }
+}
+
+fn output_error_and_loss(y_hat: &Matrix, y: &Matrix, weights: &Matrix, dz3: &mut Matrix) -> f64 {
+    let mut sq_sum = 0.0;
+    for (((&yh, &yt), &w), dz) in
+        y_hat.data.iter().zip(y.data.iter()).zip(weights.data.iter()).zip(dz3.data.iter_mut())
+    {
+        let d = yh - yt;
+        *dz = w * d;
+        sq_sum += w * d * d;
+    }
+    sq_sum / (2.0 * y.cols as f64)
+}
+
+fn scale_in_place(mat: &mut Matrix, scale: f64) {
+    for v in mat.data.iter_mut() {
+        *v *= scale;
+    }
+}
+
+fn sum_cols_scaled_into(src: &Matrix, out: &mut Matrix, scale: f64) {
+    let cols = src.cols;
+    for (r, row) in src.data.chunks_exact(cols).enumerate() {
+        let sum: f64 = row.iter().sum();
+        out.data[r] = sum * scale;
+    }
+}
+
+fn hadamard_tanh_deriv_in_place(dz: &mut Matrix, a: &Matrix) {
+    for (z, &act) in dz.data.iter_mut().zip(a.data.iter()) {
+        *z *= 1.0 - act * act;
+    }
+}
+
+impl TrainWorkspace {
+    fn new(hidden: usize, batch_size: usize) -> Self {
+        Self {
+            x: Matrix::zeros(2, batch_size),
+            y: Matrix::zeros(1, batch_size),
+            weights: Matrix::zeros(1, batch_size),
+            a1: Matrix::zeros(hidden, batch_size),
+            a2: Matrix::zeros(hidden, batch_size),
+            y_hat: Matrix::zeros(1, batch_size),
+            dz3: Matrix::zeros(1, batch_size),
+            dw3: Matrix::zeros(1, hidden),
+            db3: Matrix::zeros(1, 1),
+            dz2: Matrix::zeros(hidden, batch_size),
+            dw2: Matrix::zeros(hidden, hidden),
+            db2: Matrix::zeros(hidden, 1),
+            dz1: Matrix::zeros(hidden, batch_size),
+            dw1: Matrix::zeros(hidden, 2),
+            db1: Matrix::zeros(hidden, 1),
+            a2_t: Matrix::zeros(batch_size, hidden),
+            a1_t: Matrix::zeros(batch_size, hidden),
+            x_t: Matrix::zeros(batch_size, 2),
+            w3_t: Matrix::zeros(hidden, 1),
+            w2_t: Matrix::zeros(hidden, hidden),
+        }
+    }
+
+    fn fill_batch(&mut self, batch: &[Sample], loss_mode: LossMode) {
+        let cols = batch.len();
+        debug_assert_eq!(cols, self.x.cols);
+        for (col, s) in batch.iter().enumerate() {
+            self.x.data[col] = s.x1;
+            self.x.data[cols + col] = s.x2;
+            self.y.data[col] = s.y_true;
+            self.weights.data[col] = match loss_mode {
+                LossMode::Mse => 1.0,
+                LossMode::DistMse => {
+                    let r = ((s.raw_x - 0x5A) as f64).hypot(s.raw_y as f64);
+                    (r / 100.0).powi(2)
+                }
+                LossMode::FlooredDistMse => {
+                    let r = ((s.raw_x - 0x5A) as f64).hypot(s.raw_y as f64);
+                    1.0 + (r / 100.0).powi(2)
+                }
+            };
+        }
+    }
+
+    fn train_batch(&mut self, mlp: &Mlp, batch: &[Sample], loss_mode: LossMode) -> f64 {
+        self.fill_batch(batch, loss_mode);
+
+        mlp.w1.matmul_into(&self.x, &mut self.a1);
+        add_bias_tanh(&mut self.a1, &mlp.b1);
+
+        mlp.w2.matmul_into(&self.a1, &mut self.a2);
+        add_bias_tanh(&mut self.a2, &mlp.b2);
+
+        mlp.w3.matmul_into(&self.a2, &mut self.y_hat);
+        add_bias(&mut self.y_hat, &mlp.b3);
+
+        let loss = output_error_and_loss(&self.y_hat, &self.y, &self.weights, &mut self.dz3);
+        let inv_n = 1.0 / (batch.len() as f64);
+
+        self.a2.transpose_into(&mut self.a2_t);
+        self.dz3.matmul_into(&self.a2_t, &mut self.dw3);
+        scale_in_place(&mut self.dw3, inv_n);
+        sum_cols_scaled_into(&self.dz3, &mut self.db3, inv_n);
+
+        mlp.w3.transpose_into(&mut self.w3_t);
+        self.w3_t.matmul_into(&self.dz3, &mut self.dz2);
+        hadamard_tanh_deriv_in_place(&mut self.dz2, &self.a2);
+        self.a1.transpose_into(&mut self.a1_t);
+        self.dz2.matmul_into(&self.a1_t, &mut self.dw2);
+        scale_in_place(&mut self.dw2, inv_n);
+        sum_cols_scaled_into(&self.dz2, &mut self.db2, inv_n);
+
+        mlp.w2.transpose_into(&mut self.w2_t);
+        self.w2_t.matmul_into(&self.dz2, &mut self.dz1);
+        hadamard_tanh_deriv_in_place(&mut self.dz1, &self.a1);
+        self.x.transpose_into(&mut self.x_t);
+        self.dz1.matmul_into(&self.x_t, &mut self.dw1);
+        scale_in_place(&mut self.dw1, inv_n);
+        sum_cols_scaled_into(&self.dz1, &mut self.db1, inv_n);
+
+        loss
     }
 }
 
@@ -216,24 +382,26 @@ impl Adam {
         }
     }
 
-    fn step(&mut self, mlp: &mut Mlp, grads: &Gradients, lr: f64) {
+    fn step_ws(&mut self, mlp: &mut Mlp, ws: &TrainWorkspace, lr: f64) {
         self.t += 1;
         let beta1_corr = 1.0 - self.beta1.powi(self.t as i32);
         let beta2_corr = 1.0 - self.beta2.powi(self.t as i32);
+        let one_minus_beta1 = 1.0 - self.beta1;
+        let one_minus_beta2 = 1.0 - self.beta2;
 
         for (p, g, m, v) in [
-            (&mut mlp.w1, &grads.dw1, &mut self.m_w1, &mut self.v_w1),
-            (&mut mlp.b1, &grads.db1, &mut self.m_b1, &mut self.v_b1),
-            (&mut mlp.w2, &grads.dw2, &mut self.m_w2, &mut self.v_w2),
-            (&mut mlp.b2, &grads.db2, &mut self.m_b2, &mut self.v_b2),
-            (&mut mlp.w3, &grads.dw3, &mut self.m_w3, &mut self.v_w3),
-            (&mut mlp.b3, &grads.db3, &mut self.m_b3, &mut self.v_b3),
+            (&mut mlp.w1, &ws.dw1, &mut self.m_w1, &mut self.v_w1),
+            (&mut mlp.b1, &ws.db1, &mut self.m_b1, &mut self.v_b1),
+            (&mut mlp.w2, &ws.dw2, &mut self.m_w2, &mut self.v_w2),
+            (&mut mlp.b2, &ws.db2, &mut self.m_b2, &mut self.v_b2),
+            (&mut mlp.w3, &ws.dw3, &mut self.m_w3, &mut self.v_w3),
+            (&mut mlp.b3, &ws.db3, &mut self.m_b3, &mut self.v_b3),
         ] {
             for (((w, dw), m_val), v_val) in
                 p.data.iter_mut().zip(g.data.iter()).zip(m.data.iter_mut()).zip(v.data.iter_mut())
             {
-                *m_val = self.beta1 * *m_val + (1.0 - self.beta1) * dw;
-                *v_val = self.beta2 * *v_val + (1.0 - self.beta2) * dw * dw;
+                *m_val = self.beta1 * *m_val + one_minus_beta1 * dw;
+                *v_val = self.beta2 * *v_val + one_minus_beta2 * dw * dw;
                 let m_hat = *m_val / beta1_corr;
                 let v_hat = *v_val / beta2_corr;
                 *w -= lr * m_hat / (v_hat.sqrt() + self.eps);
@@ -285,26 +453,6 @@ fn pack_batch(batch: &[Sample]) -> (Matrix, Matrix) {
     }
 
     (x, y)
-}
-
-fn batch_weights(batch: &[Sample], loss_mode: LossMode) -> Matrix {
-    let n = batch.len();
-    let mut w = Matrix::zeros(1, n);
-    for (col, s) in batch.iter().enumerate() {
-        let weight = match loss_mode {
-            LossMode::Mse => 1.0,
-            LossMode::DistMse => {
-                let r = ((s.raw_x - 0x5A) as f64).hypot(s.raw_y as f64);
-                (r / 100.0).powi(2)
-            }
-            LossMode::FlooredDistMse => {
-                let r = ((s.raw_x - 0x5A) as f64).hypot(s.raw_y as f64);
-                1.0 + (r / 100.0).powi(2)
-            }
-        };
-        w.set(0, col, weight);
-    }
-    w
 }
 
 fn raycast_hit(pred_deg: f64, raw_x: i32, raw_y: i32) -> bool {
@@ -553,6 +701,7 @@ fn print_scoreboard(
 }
 
 fn main() {
+    let total_start = Instant::now();
     let cfg = parse_args();
 
     let mut rng = StdRng::seed_from_u64(0x2A);
@@ -569,11 +718,16 @@ fn main() {
     let lr_max = 0.01;
     let lr_min = 1e-5;
     let batch_size = 0x20;
+    let mut ws = TrainWorkspace::new(cfg.hidden, batch_size);
 
     let mut milestone_95: Option<usize> = None;
     let mut milestone_99: Option<usize> = None;
 
+    let mut train_loop_time = Duration::ZERO;
+    let mut milestone_eval_time = Duration::ZERO;
+
     for epoch in 1..=epochs {
+        let epoch_train_start = Instant::now();
         if cfg.lr_schedule == LrSchedule::Cosine {
             let denom = (epochs - 1).max(1) as f64;
             lr = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (PI * (epoch - 1) as f64 / denom).cos());
@@ -585,21 +739,20 @@ fn main() {
         let mut batch_count = 0;
 
         for batch in train_data.chunks_exact(batch_size) {
-            let (x, y) = pack_batch(batch);
-            let weights = batch_weights(batch, cfg.loss_mode);
-            let (a1, a2, y_hat) = mlp.forward(&x);
-
-            epoch_loss += Mlp::half_mse(&y_hat, &y, &weights);
-            let grads = mlp.backward(&x, &y, &a1, &a2, &y_hat, &weights);
+            epoch_loss += ws.train_batch(&mlp, batch, cfg.loss_mode);
 
             match cfg.mode {
-                OptimizerMode::Adam => adam.step(&mut mlp, &grads, lr),
-                OptimizerMode::Sgd => mlp.sgd_step(&grads, lr),
+                OptimizerMode::Adam => adam.step_ws(&mut mlp, &ws, lr),
+                OptimizerMode::Sgd => {
+                    mlp.sgd_step_slices(&ws.dw1, &ws.db1, &ws.dw2, &ws.db2, &ws.dw3, &ws.db3, lr)
+                }
             }
             batch_count += 1;
         }
+        train_loop_time += epoch_train_start.elapsed();
 
         if epoch % 0x0A == 0 && (milestone_95.is_none() || milestone_99.is_none()) {
+            let eval_start = Instant::now();
             let eval = evaluate(&mlp, &test_data, false);
             if milestone_95.is_none() && eval.hit_rate >= 95.0 {
                 milestone_95 = Some(epoch);
@@ -607,6 +760,7 @@ fn main() {
             if milestone_99.is_none() && eval.hit_rate >= 99.0 {
                 milestone_99 = Some(epoch);
             }
+            milestone_eval_time += eval_start.elapsed();
         }
 
         if epoch % 0x32 == 0 {
@@ -628,10 +782,12 @@ fn main() {
         }
     }
 
+    let final_eval_start = Instant::now();
     let full_grid = generate_full_grid();
     let train_metrics = evaluate(&mlp, &train_data, false);
     let test_metrics = evaluate(&mlp, &test_data, true);
     let grid_metrics = evaluate(&mlp, &full_grid, true);
+    let final_eval_time = final_eval_start.elapsed();
 
     print_scoreboard(
         cfg,
@@ -642,6 +798,13 @@ fn main() {
         milestone_95,
         milestone_99,
     );
+
+    let total_wall_time = total_start.elapsed();
+    println!("\n=== Phase Timing Breakdown ===");
+    println!("Train loop time:     {:.4}s", train_loop_time.as_secs_f64());
+    println!("Milestone eval time: {:.4}s", milestone_eval_time.as_secs_f64());
+    println!("Final eval time:     {:.4}s", final_eval_time.as_secs_f64());
+    println!("Total wall time:     {:.4}s", total_wall_time.as_secs_f64());
 }
 
 #[cfg(test)]

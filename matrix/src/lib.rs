@@ -94,13 +94,22 @@ impl Matrix {
         out
     }
 
-    pub fn transpose(&self) -> Matrix {
-        let mut out = Matrix::zeros(self.cols, self.rows);
+    pub fn transpose_into(&self, out: &mut Matrix) {
+        assert_eq!(out.rows, self.cols, "transpose_into output row mismatch");
+        assert_eq!(out.cols, self.rows, "transpose_into output col mismatch");
+        assert_eq!(self.data.len(), self.rows * self.cols, "src data length mismatch");
+        assert_eq!(out.data.len(), out.rows * out.cols, "out data length mismatch");
+
         for r in 0..self.rows {
             for c in 0..self.cols {
-                out.set(c, r, self.get(r, c));
+                out.data[c * self.rows + r] = self.data[r * self.cols + c];
             }
         }
+    }
+
+    pub fn transpose(&self) -> Matrix {
+        let mut out = Matrix::zeros(self.cols, self.rows);
+        self.transpose_into(&mut out);
 
         out
     }
@@ -795,5 +804,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_transpose_into() {
+        let m = Matrix::from_vec(2, 3, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let expected = m.transpose();
+        let mut out = Matrix::from_vec(3, 2, vec![999.0; 6]);
+        m.transpose_into(&mut out);
+        assert_eq!(out.rows, expected.rows);
+        assert_eq!(out.cols, expected.cols);
+        assert_eq!(out.data, expected.data);
     }
 }
