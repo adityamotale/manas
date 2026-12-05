@@ -2,6 +2,7 @@ use matrix::Matrix;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
+use std::f64::consts::PI;
 
 #[derive(Clone, Debug)]
 struct Sample {
@@ -19,10 +20,18 @@ enum OptimizerMode {
     Sgd,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LrSchedule {
+    Step,
+    Cosine,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CliConfig {
     mode: OptimizerMode,
     hidden: usize,
+    epochs: usize,
+    lr_schedule: LrSchedule,
 }
 
 struct MissedTarget {
@@ -348,6 +357,8 @@ fn evaluate(mlp: &Mlp, data: &[Sample], collect_misses: bool) -> EvalMetrics {
 fn parse_args() -> CliConfig {
     let mut mode = OptimizerMode::Adam;
     let mut hidden: usize = 0x10;
+    let mut epochs: usize = 0x01F4;
+    let mut lr_schedule = LrSchedule::Step;
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -367,14 +378,47 @@ fn parse_args() -> CliConfig {
                     }
                 };
             }
+            "--epochs" => {
+                let Some(val) = args.next() else {
+                    eprintln!("Missing value for --epochs <usize>.");
+                    std::process::exit(1);
+                };
+                epochs = match val.parse::<usize>() {
+                    Ok(e) if e > 0 => e,
+                    _ => {
+                        eprintln!("Invalid --epochs value '{}': expected positive integer.", val);
+                        std::process::exit(1);
+                    }
+                };
+            }
+            "--lr-schedule" => {
+                let Some(val) = args.next() else {
+                    eprintln!("Missing value for --lr-schedule <step|cosine>.");
+                    std::process::exit(1);
+                };
+                lr_schedule = match val.as_str() {
+                    "step" => LrSchedule::Step,
+                    "cosine" => LrSchedule::Cosine,
+                    _ => {
+                        eprintln!(
+                            "Invalid --lr-schedule value '{}': expected 'step' or 'cosine'.",
+                            val
+                        );
+                        std::process::exit(1);
+                    }
+                };
+            }
             other => {
-                eprintln!("Unknown argument: {}. Use --adam, --sgd, or --hidden <usize>.", other);
+                eprintln!(
+                    "Unknown argument: {}. Use --adam, --sgd, --hidden <usize>, --epochs <usize>, or --lr-schedule <step|cosine>.",
+                    other
+                );
                 std::process::exit(1);
             }
         }
     }
 
-    CliConfig { mode, hidden }
+    CliConfig { mode, hidden, epochs, lr_schedule }
 }
 
 fn format_milestone(epoch: Option<usize>) -> String {
@@ -406,14 +450,16 @@ fn print_scoreboard(
     milestone_95: Option<usize>,
     milestone_99: Option<usize>,
 ) {
-    let opt_name = match cfg.mode {
-        OptimizerMode::Adam => "Adam + Step LR Decay",
-        OptimizerMode::Sgd => "Vanilla SGD (lr=0.05)",
+    let opt_name = match (cfg.mode, cfg.lr_schedule) {
+        (OptimizerMode::Adam, LrSchedule::Step) => "Adam + Step LR",
+        (OptimizerMode::Adam, LrSchedule::Cosine) => "Adam + Cosine LR",
+        (OptimizerMode::Sgd, LrSchedule::Step) => "Vanilla SGD (lr=0.05)",
+        (OptimizerMode::Sgd, LrSchedule::Cosine) => "SGD + Cosine LR",
     };
 
     println!(
-        "\n=== Unified Scoreboard ({} | 2->{}->{}->1 | {} params) ===",
-        opt_name, cfg.hidden, cfg.hidden, param_count
+        "\n=== Unified Scoreboard ({} | {} ep | 2->{}->{}->1 | {} params) ===",
+        opt_name, cfg.epochs, cfg.hidden, cfg.hidden, param_count
     );
     println!("Train MAE (deg):            {:.4}", train_metrics.mae);
     println!("Test MAE (deg):             {:.4}", test_metrics.mae);
@@ -438,15 +484,16 @@ fn print_scoreboard(
     );
     if test_metrics.missed_targets.is_empty() {
         println!("None (100% test hit rate).");
-        if !grid_metrics.missed_targets.is_empty() {
-            println!(
-                "\n=== Full-Grid Error Forensics (Missed Grid Targets: {}, showing top 10 by lateral miss) ===",
-                grid_metrics.misses
-            );
-            print_missed_table(&grid_metrics.missed_targets, 0x0A);
-        }
     } else {
         print_missed_table(&test_metrics.missed_targets, 0x0F);
+    }
+
+    if !grid_metrics.missed_targets.is_empty() {
+        println!(
+            "\n=== Full-Grid Error Forensics (Missed Grid Targets: {}, showing top 10 by lateral miss) ===",
+            grid_metrics.misses
+        );
+        print_missed_table(&grid_metrics.missed_targets, 0x0A);
     }
 }
 
@@ -463,13 +510,20 @@ fn main() {
         OptimizerMode::Adam => 0.01,
         OptimizerMode::Sgd => 0.05,
     };
-    let epochs = 0x01F4;
+    let epochs = cfg.epochs;
+    let lr_max = 0.01;
+    let lr_min = 1e-5;
     let batch_size = 0x20;
 
     let mut milestone_95: Option<usize> = None;
     let mut milestone_99: Option<usize> = None;
 
     for epoch in 1..=epochs {
+        if cfg.lr_schedule == LrSchedule::Cosine {
+            let denom = (epochs - 1).max(1) as f64;
+            lr = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (PI * (epoch - 1) as f64 / denom).cos());
+        }
+
         train_data.shuffle(&mut rng);
 
         let mut epoch_loss = 0.0;
@@ -509,7 +563,11 @@ fn main() {
             );
         }
 
-        if cfg.mode == OptimizerMode::Adam && epoch % 0x64 == 0 && epoch < epochs {
+        if cfg.lr_schedule == LrSchedule::Step
+            && cfg.mode == OptimizerMode::Adam
+            && epoch % 0x64 == 0
+            && epoch < epochs
+        {
             lr *= 0.5;
         }
     }
@@ -517,7 +575,7 @@ fn main() {
     let full_grid = generate_full_grid();
     let train_metrics = evaluate(&mlp, &train_data, false);
     let test_metrics = evaluate(&mlp, &test_data, true);
-    let grid_metrics = evaluate(&mlp, &full_grid, test_metrics.misses == 0);
+    let grid_metrics = evaluate(&mlp, &full_grid, true);
 
     print_scoreboard(
         cfg,
