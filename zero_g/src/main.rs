@@ -34,6 +34,12 @@ enum LossMode {
     FlooredDistMse,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TanhMode {
+    Libm,
+    Pade,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CliConfig {
     mode: OptimizerMode,
@@ -41,6 +47,7 @@ struct CliConfig {
     epochs: usize,
     lr_schedule: LrSchedule,
     loss_mode: LossMode,
+    tanh_mode: TanhMode,
 }
 
 struct MissedTarget {
@@ -114,12 +121,21 @@ impl Mlp {
             + self.b3.data.len()
     }
 
+    #[cfg(test)]
     fn forward(&self, x: &Matrix) -> (Matrix, Matrix, Matrix) {
+        self.forward_with(x, TanhMode::Libm)
+    }
+
+    fn forward_with(&self, x: &Matrix, tanh_mode: TanhMode) -> (Matrix, Matrix, Matrix) {
+        let tanh_fn: fn(f64) -> f64 = match tanh_mode {
+            TanhMode::Libm => f64::tanh,
+            TanhMode::Pade => fast_tanh_pade,
+        };
         let z1 = self.w1.matmul(x).add_col_broadcast(&self.b1);
-        let a1 = z1.map(f64::tanh);
+        let a1 = z1.map(tanh_fn);
 
         let z2 = self.w2.matmul(&a1).add_col_broadcast(&self.b2);
-        let a2 = z2.map(f64::tanh);
+        let a2 = z2.map(tanh_fn);
 
         let y_hat = self.w3.matmul(&a2).add_col_broadcast(&self.b3);
         (a1, a2, y_hat)
@@ -128,8 +144,7 @@ impl Mlp {
     #[cfg(test)]
     fn half_mse(y_hat: &Matrix, y: &Matrix, weights: &Matrix) -> f64 {
         let diff = y_hat.sub(y);
-        let sq_sum: f64 =
-            diff.data.iter().zip(weights.data.iter()).map(|(&d, &w)| w * d * d).sum();
+        let sq_sum: f64 = diff.data.iter().zip(weights.data.iter()).map(|(&d, &w)| w * d * d).sum();
 
         sq_sum / (2.0 * y.cols as f64)
     }
@@ -163,7 +178,16 @@ impl Mlp {
         Gradients { dw1, db1, dw2, db2, dw3, db3 }
     }
 
-    fn sgd_step_slices(&mut self, dw1: &Matrix, db1: &Matrix, dw2: &Matrix, db2: &Matrix, dw3: &Matrix, db3: &Matrix, lr: f64) {
+    fn sgd_step_slices(
+        &mut self,
+        dw1: &Matrix,
+        db1: &Matrix,
+        dw2: &Matrix,
+        db2: &Matrix,
+        dw3: &Matrix,
+        db3: &Matrix,
+        lr: f64,
+    ) {
         for (p, g) in [
             (&mut self.w1, dw1),
             (&mut self.b1, db1),
@@ -202,13 +226,30 @@ struct TrainWorkspace {
     w2_t: Matrix,
 }
 
-fn add_bias_tanh(mat: &mut Matrix, bias: &Matrix) {
+#[inline(always)]
+fn fast_tanh_pade(x: f64) -> f64 {
+    let x = x.clamp(-4.97, 4.97);
+    let x2 = x * x;
+    let num = x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)));
+    let den = 135135.0 + x2 * (62370.0 + x2 * (3150.0 + x2 * 28.0));
+    (num / den).clamp(-1.0, 1.0)
+}
+
+#[inline(always)]
+fn add_bias_tanh_loop(mat: &mut Matrix, bias: &Matrix, tanh_fn: impl Fn(f64) -> f64) {
     let cols = mat.cols;
     for (r, row) in mat.data.chunks_exact_mut(cols).enumerate() {
         let b = bias.data[r];
         for v in row.iter_mut() {
-            *v = (*v + b).tanh();
+            *v = tanh_fn(*v + b);
         }
+    }
+}
+
+fn add_bias_tanh(mat: &mut Matrix, bias: &Matrix, tanh_mode: TanhMode) {
+    match tanh_mode {
+        TanhMode::Libm => add_bias_tanh_loop(mat, bias, f64::tanh),
+        TanhMode::Pade => add_bias_tanh_loop(mat, bias, fast_tanh_pade),
     }
 }
 
@@ -252,6 +293,12 @@ fn hadamard_tanh_deriv_in_place(dz: &mut Matrix, a: &Matrix) {
     for (z, &act) in dz.data.iter_mut().zip(a.data.iter()) {
         *z *= 1.0 - act * act;
     }
+}
+
+#[derive(Default)]
+struct TrainProfile {
+    matmul: Duration,
+    tanh: Duration,
 }
 
 impl TrainWorkspace {
@@ -301,39 +348,66 @@ impl TrainWorkspace {
         }
     }
 
-    fn train_batch(&mut self, mlp: &Mlp, batch: &[Sample], loss_mode: LossMode) -> f64 {
+    fn train_batch(
+        &mut self,
+        mlp: &Mlp,
+        batch: &[Sample],
+        loss_mode: LossMode,
+        tanh_mode: TanhMode,
+        prof: &mut TrainProfile,
+    ) -> f64 {
         self.fill_batch(batch, loss_mode);
 
+        let t = Instant::now();
         mlp.w1.matmul_into(&self.x, &mut self.a1);
-        add_bias_tanh(&mut self.a1, &mlp.b1);
+        prof.matmul += t.elapsed();
+        let t = Instant::now();
+        add_bias_tanh(&mut self.a1, &mlp.b1, tanh_mode);
+        prof.tanh += t.elapsed();
 
+        let t = Instant::now();
         mlp.w2.matmul_into(&self.a1, &mut self.a2);
-        add_bias_tanh(&mut self.a2, &mlp.b2);
+        prof.matmul += t.elapsed();
+        let t = Instant::now();
+        add_bias_tanh(&mut self.a2, &mlp.b2, tanh_mode);
+        prof.tanh += t.elapsed();
 
+        let t = Instant::now();
         mlp.w3.matmul_into(&self.a2, &mut self.y_hat);
+        prof.matmul += t.elapsed();
         add_bias(&mut self.y_hat, &mlp.b3);
 
         let loss = output_error_and_loss(&self.y_hat, &self.y, &self.weights, &mut self.dz3);
         let inv_n = 1.0 / (batch.len() as f64);
 
         self.a2.transpose_into(&mut self.a2_t);
+        let t = Instant::now();
         self.dz3.matmul_into(&self.a2_t, &mut self.dw3);
+        prof.matmul += t.elapsed();
         scale_in_place(&mut self.dw3, inv_n);
         sum_cols_scaled_into(&self.dz3, &mut self.db3, inv_n);
 
         mlp.w3.transpose_into(&mut self.w3_t);
+        let t = Instant::now();
         self.w3_t.matmul_into(&self.dz3, &mut self.dz2);
+        prof.matmul += t.elapsed();
         hadamard_tanh_deriv_in_place(&mut self.dz2, &self.a2);
         self.a1.transpose_into(&mut self.a1_t);
+        let t = Instant::now();
         self.dz2.matmul_into(&self.a1_t, &mut self.dw2);
+        prof.matmul += t.elapsed();
         scale_in_place(&mut self.dw2, inv_n);
         sum_cols_scaled_into(&self.dz2, &mut self.db2, inv_n);
 
         mlp.w2.transpose_into(&mut self.w2_t);
+        let t = Instant::now();
         self.w2_t.matmul_into(&self.dz2, &mut self.dz1);
+        prof.matmul += t.elapsed();
         hadamard_tanh_deriv_in_place(&mut self.dz1, &self.a1);
         self.x.transpose_into(&mut self.x_t);
+        let t = Instant::now();
         self.dz1.matmul_into(&self.x_t, &mut self.dw1);
+        prof.matmul += t.elapsed();
         scale_in_place(&mut self.dw1, inv_n);
         sum_cols_scaled_into(&self.dz1, &mut self.db1, inv_n);
 
@@ -481,9 +555,9 @@ fn raycast_hit(pred_deg: f64, raw_x: i32, raw_y: i32) -> bool {
     }
 }
 
-fn evaluate(mlp: &Mlp, data: &[Sample], collect_misses: bool) -> EvalMetrics {
+fn evaluate(mlp: &Mlp, data: &[Sample], collect_misses: bool, tanh_mode: TanhMode) -> EvalMetrics {
     let (x, _) = pack_batch(data);
-    let (_, _, y_hat) = mlp.forward(&x);
+    let (_, _, y_hat) = mlp.forward_with(&x, tanh_mode);
 
     let total = data.len();
     let mut hits = 0usize;
@@ -538,6 +612,7 @@ fn parse_args() -> CliConfig {
     let mut epochs: usize = 0x01F4;
     let mut lr_schedule = LrSchedule::Step;
     let mut loss_mode = LossMode::Mse;
+    let mut tanh_mode = TanhMode::Libm;
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -605,9 +680,23 @@ fn parse_args() -> CliConfig {
                     }
                 };
             }
+            "--tanh" => {
+                let Some(val) = args.next() else {
+                    eprintln!("Missing value for --tanh <libm|pade>.");
+                    std::process::exit(1);
+                };
+                tanh_mode = match val.as_str() {
+                    "libm" => TanhMode::Libm,
+                    "pade" => TanhMode::Pade,
+                    _ => {
+                        eprintln!("Invalid --tanh value '{}': expected 'libm' or 'pade'.", val);
+                        std::process::exit(1);
+                    }
+                };
+            }
             other => {
                 eprintln!(
-                    "Unknown argument: {}. Use --adam, --sgd, --hidden <usize>, --epochs <usize>, --lr-schedule <step|cosine>, or --loss <mse|dist-mse|floored-dist-mse>.",
+                    "Unknown argument: {}. Use --adam, --sgd, --hidden <usize>, --epochs <usize>, --lr-schedule <step|cosine>, --loss <mse|dist-mse|floored-dist-mse>, or --tanh <libm|pade>.",
                     other
                 );
                 std::process::exit(1);
@@ -615,7 +704,7 @@ fn parse_args() -> CliConfig {
         }
     }
 
-    CliConfig { mode, hidden, epochs, lr_schedule, loss_mode }
+    CliConfig { mode, hidden, epochs, lr_schedule, loss_mode, tanh_mode }
 }
 
 fn format_milestone(epoch: Option<usize>) -> String {
@@ -725,6 +814,8 @@ fn main() {
 
     let mut train_loop_time = Duration::ZERO;
     let mut milestone_eval_time = Duration::ZERO;
+    let mut train_prof = TrainProfile::default();
+    let mut opt_time = Duration::ZERO;
 
     for epoch in 1..=epochs {
         let epoch_train_start = Instant::now();
@@ -739,21 +830,24 @@ fn main() {
         let mut batch_count = 0;
 
         for batch in train_data.chunks_exact(batch_size) {
-            epoch_loss += ws.train_batch(&mlp, batch, cfg.loss_mode);
+            epoch_loss +=
+                ws.train_batch(&mlp, batch, cfg.loss_mode, cfg.tanh_mode, &mut train_prof);
 
+            let opt_start = Instant::now();
             match cfg.mode {
                 OptimizerMode::Adam => adam.step_ws(&mut mlp, &ws, lr),
                 OptimizerMode::Sgd => {
                     mlp.sgd_step_slices(&ws.dw1, &ws.db1, &ws.dw2, &ws.db2, &ws.dw3, &ws.db3, lr)
                 }
             }
+            opt_time += opt_start.elapsed();
             batch_count += 1;
         }
         train_loop_time += epoch_train_start.elapsed();
 
         if epoch % 0x0A == 0 && (milestone_95.is_none() || milestone_99.is_none()) {
             let eval_start = Instant::now();
-            let eval = evaluate(&mlp, &test_data, false);
+            let eval = evaluate(&mlp, &test_data, false, cfg.tanh_mode);
             if milestone_95.is_none() && eval.hit_rate >= 95.0 {
                 milestone_95 = Some(epoch);
             }
@@ -784,9 +878,9 @@ fn main() {
 
     let final_eval_start = Instant::now();
     let full_grid = generate_full_grid();
-    let train_metrics = evaluate(&mlp, &train_data, false);
-    let test_metrics = evaluate(&mlp, &test_data, true);
-    let grid_metrics = evaluate(&mlp, &full_grid, true);
+    let train_metrics = evaluate(&mlp, &train_data, false, cfg.tanh_mode);
+    let test_metrics = evaluate(&mlp, &test_data, true, cfg.tanh_mode);
+    let grid_metrics = evaluate(&mlp, &full_grid, true, cfg.tanh_mode);
     let final_eval_time = final_eval_start.elapsed();
 
     print_scoreboard(
@@ -800,8 +894,13 @@ fn main() {
     );
 
     let total_wall_time = total_start.elapsed();
+    let other_time = train_loop_time.saturating_sub(train_prof.matmul + train_prof.tanh + opt_time);
     println!("\n=== Phase Timing Breakdown ===");
     println!("Train loop time:     {:.4}s", train_loop_time.as_secs_f64());
+    println!("  Matmul:            {:.4}s", train_prof.matmul.as_secs_f64());
+    println!("  Tanh:              {:.4}s", train_prof.tanh.as_secs_f64());
+    println!("  Optimizer update:  {:.4}s", opt_time.as_secs_f64());
+    println!("  Other:             {:.4}s", other_time.as_secs_f64());
     println!("Milestone eval time: {:.4}s", milestone_eval_time.as_secs_f64());
     println!("Final eval time:     {:.4}s", final_eval_time.as_secs_f64());
     println!("Total wall time:     {:.4}s", total_wall_time.as_secs_f64());
