@@ -26,12 +26,20 @@ enum LrSchedule {
     Cosine,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LossMode {
+    Mse,
+    DistMse,
+    FlooredDistMse,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CliConfig {
     mode: OptimizerMode,
     hidden: usize,
     epochs: usize,
     lr_schedule: LrSchedule,
+    loss_mode: LossMode,
 }
 
 struct MissedTarget {
@@ -115,9 +123,10 @@ impl Mlp {
         (a1, a2, y_hat)
     }
 
-    fn half_mse(y_hat: &Matrix, y: &Matrix) -> f64 {
+    fn half_mse(y_hat: &Matrix, y: &Matrix, weights: &Matrix) -> f64 {
         let diff = y_hat.sub(y);
-        let sq_sum: f64 = diff.data.iter().map(|&d| d * d).sum();
+        let sq_sum: f64 =
+            diff.data.iter().zip(weights.data.iter()).map(|(&d, &w)| w * d * d).sum();
 
         sq_sum / (2.0 * y.cols as f64)
     }
@@ -129,10 +138,11 @@ impl Mlp {
         a1: &Matrix,
         a2: &Matrix,
         y_hat: &Matrix,
+        weights: &Matrix,
     ) -> Gradients {
         let n = y.cols as f64;
 
-        let dz3 = y_hat.sub(y);
+        let dz3 = y_hat.sub(y).hadamard(weights);
         let dw3 = dz3.matmul(&a2.transpose()).map(|v| v / n);
         let db3 = dz3.sum_cols().map(|v| v / n);
 
@@ -277,6 +287,26 @@ fn pack_batch(batch: &[Sample]) -> (Matrix, Matrix) {
     (x, y)
 }
 
+fn batch_weights(batch: &[Sample], loss_mode: LossMode) -> Matrix {
+    let n = batch.len();
+    let mut w = Matrix::zeros(1, n);
+    for (col, s) in batch.iter().enumerate() {
+        let weight = match loss_mode {
+            LossMode::Mse => 1.0,
+            LossMode::DistMse => {
+                let r = ((s.raw_x - 0x5A) as f64).hypot(s.raw_y as f64);
+                (r / 100.0).powi(2)
+            }
+            LossMode::FlooredDistMse => {
+                let r = ((s.raw_x - 0x5A) as f64).hypot(s.raw_y as f64);
+                1.0 + (r / 100.0).powi(2)
+            }
+        };
+        w.set(0, col, weight);
+    }
+    w
+}
+
 fn raycast_hit(pred_deg: f64, raw_x: i32, raw_y: i32) -> bool {
     let rad = pred_deg.to_radians();
 
@@ -359,6 +389,7 @@ fn parse_args() -> CliConfig {
     let mut hidden: usize = 0x10;
     let mut epochs: usize = 0x01F4;
     let mut lr_schedule = LrSchedule::Step;
+    let mut loss_mode = LossMode::Mse;
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -408,9 +439,27 @@ fn parse_args() -> CliConfig {
                     }
                 };
             }
+            "--loss" => {
+                let Some(val) = args.next() else {
+                    eprintln!("Missing value for --loss <mse|dist-mse|floored-dist-mse>.");
+                    std::process::exit(1);
+                };
+                loss_mode = match val.as_str() {
+                    "mse" => LossMode::Mse,
+                    "dist-mse" => LossMode::DistMse,
+                    "floored-dist-mse" => LossMode::FlooredDistMse,
+                    _ => {
+                        eprintln!(
+                            "Invalid --loss value '{}': expected 'mse', 'dist-mse', or 'floored-dist-mse'.",
+                            val
+                        );
+                        std::process::exit(1);
+                    }
+                };
+            }
             other => {
                 eprintln!(
-                    "Unknown argument: {}. Use --adam, --sgd, --hidden <usize>, --epochs <usize>, or --lr-schedule <step|cosine>.",
+                    "Unknown argument: {}. Use --adam, --sgd, --hidden <usize>, --epochs <usize>, --lr-schedule <step|cosine>, or --loss <mse|dist-mse|floored-dist-mse>.",
                     other
                 );
                 std::process::exit(1);
@@ -418,7 +467,7 @@ fn parse_args() -> CliConfig {
         }
     }
 
-    CliConfig { mode, hidden, epochs, lr_schedule }
+    CliConfig { mode, hidden, epochs, lr_schedule, loss_mode }
 }
 
 fn format_milestone(epoch: Option<usize>) -> String {
@@ -457,9 +506,15 @@ fn print_scoreboard(
         (OptimizerMode::Sgd, LrSchedule::Cosine) => "SGD + Cosine LR",
     };
 
+    let loss_name = match cfg.loss_mode {
+        LossMode::Mse => "MSE",
+        LossMode::DistMse => "Dist-MSE",
+        LossMode::FlooredDistMse => "Floored-Dist-MSE",
+    };
+
     println!(
-        "\n=== Unified Scoreboard ({} | {} ep | 2->{}->{}->1 | {} params) ===",
-        opt_name, cfg.epochs, cfg.hidden, cfg.hidden, param_count
+        "\n=== Unified Scoreboard ({} | {} | {} ep | 2->{}->{}->1 | {} params) ===",
+        opt_name, loss_name, cfg.epochs, cfg.hidden, cfg.hidden, param_count
     );
     println!("Train MAE (deg):            {:.4}", train_metrics.mae);
     println!("Test MAE (deg):             {:.4}", test_metrics.mae);
@@ -531,10 +586,11 @@ fn main() {
 
         for batch in train_data.chunks_exact(batch_size) {
             let (x, y) = pack_batch(batch);
+            let weights = batch_weights(batch, cfg.loss_mode);
             let (a1, a2, y_hat) = mlp.forward(&x);
 
-            epoch_loss += Mlp::half_mse(&y_hat, &y);
-            let grads = mlp.backward(&x, &y, &a1, &a2, &y_hat);
+            epoch_loss += Mlp::half_mse(&y_hat, &y, &weights);
+            let grads = mlp.backward(&x, &y, &a1, &a2, &y_hat, &weights);
 
             match cfg.mode {
                 OptimizerMode::Adam => adam.step(&mut mlp, &grads, lr),
@@ -596,6 +652,7 @@ mod tests {
         mlp: &mut Mlp,
         x: &Matrix,
         y: &Matrix,
+        weights: &Matrix,
         analytical: &Matrix,
         selector: fn(&mut Mlp) -> &mut Matrix,
         layer_name: &str,
@@ -607,11 +664,11 @@ mod tests {
 
             selector(mlp).data[idx] = orig + eps;
             let (_, _, yp) = mlp.forward(x);
-            let loss_plus = Mlp::half_mse(&yp, y);
+            let loss_plus = Mlp::half_mse(&yp, y, weights);
 
             selector(mlp).data[idx] = orig - eps;
             let (_, _, ym) = mlp.forward(x);
-            let loss_minus = Mlp::half_mse(&ym, y);
+            let loss_minus = Mlp::half_mse(&ym, y, weights);
 
             selector(mlp).data[idx] = orig;
 
@@ -641,15 +698,16 @@ mod tests {
 
         let x = Matrix::from_vec(2, 4, vec![-0.5, 0.2, 0.8, -0.1, 0.3, -0.7, 0.4, 0.9]);
         let y = Matrix::from_vec(1, 4, vec![0.4, -0.2, 0.1, 0.75]);
+        let weights = Matrix::from_vec(1, 4, vec![0.5, 1.2, 2.0, 0.8]);
 
         let (a1, a2, y_hat) = mlp.forward(&x);
-        let grads = mlp.backward(&x, &y, &a1, &a2, &y_hat);
+        let grads = mlp.backward(&x, &y, &a1, &a2, &y_hat, &weights);
 
-        check_param_grad(&mut mlp, &x, &y, &grads.dw1, |m| &mut m.w1, "W1");
-        check_param_grad(&mut mlp, &x, &y, &grads.db1, |m| &mut m.b1, "b1");
-        check_param_grad(&mut mlp, &x, &y, &grads.dw2, |m| &mut m.w2, "W2");
-        check_param_grad(&mut mlp, &x, &y, &grads.db2, |m| &mut m.b2, "b2");
-        check_param_grad(&mut mlp, &x, &y, &grads.dw3, |m| &mut m.w3, "W3");
-        check_param_grad(&mut mlp, &x, &y, &grads.db3, |m| &mut m.b3, "b3");
+        check_param_grad(&mut mlp, &x, &y, &weights, &grads.dw1, |m| &mut m.w1, "W1");
+        check_param_grad(&mut mlp, &x, &y, &weights, &grads.db1, |m| &mut m.b1, "b1");
+        check_param_grad(&mut mlp, &x, &y, &weights, &grads.dw2, |m| &mut m.w2, "W2");
+        check_param_grad(&mut mlp, &x, &y, &weights, &grads.db2, |m| &mut m.b2, "b2");
+        check_param_grad(&mut mlp, &x, &y, &weights, &grads.dw3, |m| &mut m.w3, "W3");
+        check_param_grad(&mut mlp, &x, &y, &weights, &grads.db3, |m| &mut m.b3, "b3");
     }
 }
