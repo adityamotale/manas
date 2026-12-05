@@ -13,6 +13,38 @@ struct Sample {
     y_true: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptimizerMode {
+    Adam,
+    Sgd,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CliConfig {
+    mode: OptimizerMode,
+    hidden: usize,
+}
+
+struct MissedTarget {
+    raw_x: i32,
+    raw_y: i32,
+    r: f64,
+    true_deg: f64,
+    pred_deg: f64,
+    abs_err_deg: f64,
+    lateral_miss: f64,
+}
+
+struct EvalMetrics {
+    mae: f64,
+    p99_err: f64,
+    max_err: f64,
+    hit_rate: f64,
+    misses: usize,
+    total: usize,
+    missed_targets: Vec<MissedTarget>,
+}
+
 struct Mlp {
     w1: Matrix,
     b1: Matrix,
@@ -43,15 +75,24 @@ fn xavier_uniform(rows: usize, cols: usize, rng: &mut StdRng) -> Matrix {
 }
 
 impl Mlp {
-    fn new(rng: &mut StdRng) -> Self {
+    fn new(rng: &mut StdRng, hidden: usize) -> Self {
         Self {
-            w1: xavier_uniform(0x10, 2, rng),
-            b1: Matrix::zeros(0x10, 1),
-            w2: xavier_uniform(0x10, 0x10, rng),
-            b2: Matrix::zeros(0x10, 1),
-            w3: xavier_uniform(1, 0x10, rng),
+            w1: xavier_uniform(hidden, 2, rng),
+            b1: Matrix::zeros(hidden, 1),
+            w2: xavier_uniform(hidden, hidden, rng),
+            b2: Matrix::zeros(hidden, 1),
+            w3: xavier_uniform(1, hidden, rng),
             b3: Matrix::zeros(1, 1),
         }
+    }
+
+    fn param_count(&self) -> usize {
+        self.w1.data.len()
+            + self.b1.data.len()
+            + self.w2.data.len()
+            + self.b2.data.len()
+            + self.w3.data.len()
+            + self.b3.data.len()
     }
 
     fn forward(&self, x: &Matrix) -> (Matrix, Matrix, Matrix) {
@@ -97,6 +138,21 @@ impl Mlp {
         let db1 = dz1.sum_cols().map(|v| v / n);
 
         Gradients { dw1, db1, dw2, db2, dw3, db3 }
+    }
+
+    fn sgd_step(&mut self, grads: &Gradients, lr: f64) {
+        for (p, g) in [
+            (&mut self.w1, &grads.dw1),
+            (&mut self.b1, &grads.db1),
+            (&mut self.w2, &grads.dw2),
+            (&mut self.b2, &grads.db2),
+            (&mut self.w3, &grads.dw3),
+            (&mut self.b3, &grads.db3),
+        ] {
+            for (w, dw) in p.data.iter_mut().zip(g.data.iter()) {
+                *w -= lr * dw;
+            }
+        }
     }
 }
 
@@ -167,22 +223,34 @@ impl Adam {
     }
 }
 
+fn make_sample(raw_x: i32, raw_y: i32) -> Sample {
+    let true_deg = (raw_y as f64).atan2((raw_x - 0x5A) as f64).to_degrees();
+    let x1 = (raw_x as f64 - 90.0) / 90.0;
+    let x2 = (raw_y as f64 / 90.0) - 1.0;
+    let y_true = (true_deg - 90.0) / 90.0;
+    Sample { raw_x, raw_y, true_deg, x1, x2, y_true }
+}
+
 fn generate_dataset(rng: &mut StdRng) -> (Vec<Sample>, Vec<Sample>) {
     let mut samples = Vec::with_capacity(0x1900);
     for _ in 0..0x1900 {
         let raw_x = rng.random_range(0..=0xB4);
         let raw_y = rng.random_range(1..=0xB4);
-        let true_deg = (raw_y as f64).atan2((raw_x - 0x5A) as f64).to_degrees();
-
-        let x1 = (raw_x as f64 - 90.0) / 90.0;
-        let x2 = (raw_y as f64 / 90.0) - 1.0;
-        let y_true = (true_deg - 90.0) / 90.0;
-
-        samples.push(Sample { raw_x, raw_y, true_deg, x1, x2, y_true });
+        samples.push(make_sample(raw_x, raw_y));
     }
 
     let test_data = samples.split_off(0x12C0);
     (samples, test_data)
+}
+
+fn generate_full_grid() -> Vec<Sample> {
+    let mut grid = Vec::with_capacity(181 * 180);
+    for raw_x in 0..=0xB4 {
+        for raw_y in 1..=0xB4 {
+            grid.push(make_sample(raw_x, raw_y));
+        }
+    }
+    grid
 }
 
 fn pack_batch(batch: &[Sample]) -> (Matrix, Matrix) {
@@ -226,38 +294,180 @@ fn raycast_hit(pred_deg: f64, raw_x: i32, raw_y: i32) -> bool {
     }
 }
 
-fn eval_dataset(mlp: &Mlp, data: &[Sample]) -> (f64, f64) {
+fn evaluate(mlp: &Mlp, data: &[Sample], collect_misses: bool) -> EvalMetrics {
     let (x, _) = pack_batch(data);
     let (_, _, y_hat) = mlp.forward(&x);
 
+    let total = data.len();
     let mut hits = 0usize;
     let mut total_abs_err = 0.0;
+    let mut abs_errs = Vec::with_capacity(total);
+    let mut missed_targets = Vec::new();
 
     for (i, s) in data.iter().enumerate() {
         let pred_deg = y_hat.get(0, i).clamp(-1.0, 1.0) * 90.0 + 90.0;
-        total_abs_err += (pred_deg - s.true_deg).abs();
+        let abs_err_deg = (pred_deg - s.true_deg).abs();
+        total_abs_err += abs_err_deg;
+        abs_errs.push(abs_err_deg);
 
         if raycast_hit(pred_deg, s.raw_x, s.raw_y) {
             hits += 1;
+        } else if collect_misses {
+            let dx = (s.raw_x - 0x5A) as f64;
+            let dy = s.raw_y as f64;
+            let r = (dx * dx + dy * dy).sqrt();
+            let lateral_miss = r * abs_err_deg.to_radians();
+            missed_targets.push(MissedTarget {
+                raw_x: s.raw_x,
+                raw_y: s.raw_y,
+                r,
+                true_deg: s.true_deg,
+                pred_deg,
+                abs_err_deg,
+                lateral_miss,
+            });
         }
     }
 
-    let mae = total_abs_err / data.len() as f64;
-    let hit_rate = (hits as f64 / data.len() as f64) * 100.0;
+    abs_errs.sort_by(|a, b| a.total_cmp(b));
+    let p99_idx = ((total as f64 * 0.99).ceil() as usize).saturating_sub(1).min(total - 1);
+    let p99_err = abs_errs[p99_idx];
+    let max_err = *abs_errs.last().unwrap_or(&0.0);
 
-    (mae, hit_rate)
+    if collect_misses {
+        missed_targets.sort_by(|a, b| b.lateral_miss.total_cmp(&a.lateral_miss));
+    }
+
+    let misses = total - hits;
+    let mae = total_abs_err / total as f64;
+    let hit_rate = (hits as f64 / total as f64) * 100.0;
+
+    EvalMetrics { mae, p99_err, max_err, hit_rate, misses, total, missed_targets }
+}
+
+fn parse_args() -> CliConfig {
+    let mut mode = OptimizerMode::Adam;
+    let mut hidden: usize = 0x10;
+    let mut args = std::env::args().skip(1);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--adam" => mode = OptimizerMode::Adam,
+            "--sgd" => mode = OptimizerMode::Sgd,
+            "--hidden" => {
+                let Some(val) = args.next() else {
+                    eprintln!("Missing value for --hidden <usize>.");
+                    std::process::exit(1);
+                };
+                hidden = match val.parse::<usize>() {
+                    Ok(h) if h > 0 => h,
+                    _ => {
+                        eprintln!("Invalid --hidden value '{}': expected positive integer.", val);
+                        std::process::exit(1);
+                    }
+                };
+            }
+            other => {
+                eprintln!("Unknown argument: {}. Use --adam, --sgd, or --hidden <usize>.", other);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    CliConfig { mode, hidden }
+}
+
+fn format_milestone(epoch: Option<usize>) -> String {
+    match epoch {
+        Some(e) => format!("Epoch {}", e),
+        None => "N/A".to_string(),
+    }
+}
+
+fn print_missed_table(targets: &[MissedTarget], limit: usize) {
+    println!(
+        "{:>8} | {:>7} | {:>8} | {:>8} | {:>11} | {:>12}",
+        "(X, Y)", "r", "true_deg", "pred_deg", "abs_err_deg", "lateral_miss"
+    );
+    for m in targets.iter().take(limit) {
+        println!(
+            "({:>3},{:>3}) | {:>7.2} | {:>8.4} | {:>8.4} | {:>11.4} | {:>12.4}",
+            m.raw_x, m.raw_y, m.r, m.true_deg, m.pred_deg, m.abs_err_deg, m.lateral_miss
+        );
+    }
+}
+
+fn print_scoreboard(
+    cfg: CliConfig,
+    param_count: usize,
+    train_metrics: &EvalMetrics,
+    test_metrics: &EvalMetrics,
+    grid_metrics: &EvalMetrics,
+    milestone_95: Option<usize>,
+    milestone_99: Option<usize>,
+) {
+    let opt_name = match cfg.mode {
+        OptimizerMode::Adam => "Adam + Step LR Decay",
+        OptimizerMode::Sgd => "Vanilla SGD (lr=0.05)",
+    };
+
+    println!(
+        "\n=== Unified Scoreboard ({} | 2->{}->{}->1 | {} params) ===",
+        opt_name, cfg.hidden, cfg.hidden, param_count
+    );
+    println!("Train MAE (deg):            {:.4}", train_metrics.mae);
+    println!("Test MAE (deg):             {:.4}", test_metrics.mae);
+    println!("Test P99 Error (deg):       {:.4}", test_metrics.p99_err);
+    println!("Test Max Error (deg):       {:.4}", test_metrics.max_err);
+    println!(
+        "Test 1x1 Box Hit Rate:      {:.2}% (misses: {}/{})",
+        test_metrics.hit_rate, test_metrics.misses, test_metrics.total
+    );
+    println!(
+        "Full-Grid 1x1 Box Hit Rate: {:.2}% (misses: {}/{})",
+        grid_metrics.hit_rate, grid_metrics.misses, grid_metrics.total
+    );
+    println!("Full-Grid MAE (deg):        {:.4}", grid_metrics.mae);
+    println!("Full-Grid Max Error (deg):  {:.4}", grid_metrics.max_err);
+    println!("Milestone Test >= 95%:      {}", format_milestone(milestone_95));
+    println!("Milestone Test >= 99%:      {}", format_milestone(milestone_99));
+
+    println!(
+        "\n=== Error Forensics (Missed Test Targets: {}, showing top 15 by lateral miss) ===",
+        test_metrics.misses
+    );
+    if test_metrics.missed_targets.is_empty() {
+        println!("None (100% test hit rate).");
+        if !grid_metrics.missed_targets.is_empty() {
+            println!(
+                "\n=== Full-Grid Error Forensics (Missed Grid Targets: {}, showing top 10 by lateral miss) ===",
+                grid_metrics.misses
+            );
+            print_missed_table(&grid_metrics.missed_targets, 0x0A);
+        }
+    } else {
+        print_missed_table(&test_metrics.missed_targets, 0x0F);
+    }
 }
 
 fn main() {
+    let cfg = parse_args();
+
     let mut rng = StdRng::seed_from_u64(0x2A);
     let (mut train_data, test_data) = generate_dataset(&mut rng);
 
-    let mut mlp = Mlp::new(&mut rng);
+    let mut mlp = Mlp::new(&mut rng, cfg.hidden);
     let mut adam = Adam::new(&mlp, 0.9, 0.999, 1e-8);
 
-    let mut lr = 0.01;
+    let mut lr = match cfg.mode {
+        OptimizerMode::Adam => 0.01,
+        OptimizerMode::Sgd => 0.05,
+    };
     let epochs = 0x01F4;
     let batch_size = 0x20;
+
+    let mut milestone_95: Option<usize> = None;
+    let mut milestone_99: Option<usize> = None;
 
     for epoch in 1..=epochs {
         train_data.shuffle(&mut rng);
@@ -272,8 +482,21 @@ fn main() {
             epoch_loss += Mlp::half_mse(&y_hat, &y);
             let grads = mlp.backward(&x, &y, &a1, &a2, &y_hat);
 
-            adam.step(&mut mlp, &grads, lr);
+            match cfg.mode {
+                OptimizerMode::Adam => adam.step(&mut mlp, &grads, lr),
+                OptimizerMode::Sgd => mlp.sgd_step(&grads, lr),
+            }
             batch_count += 1;
+        }
+
+        if epoch % 0x0A == 0 && (milestone_95.is_none() || milestone_99.is_none()) {
+            let eval = evaluate(&mlp, &test_data, false);
+            if milestone_95.is_none() && eval.hit_rate >= 95.0 {
+                milestone_95 = Some(epoch);
+            }
+            if milestone_99.is_none() && eval.hit_rate >= 99.0 {
+                milestone_99 = Some(epoch);
+            }
         }
 
         if epoch % 0x32 == 0 {
@@ -286,17 +509,25 @@ fn main() {
             );
         }
 
-        if epoch % 0x64 == 0 && epoch < epochs {
+        if cfg.mode == OptimizerMode::Adam && epoch % 0x64 == 0 && epoch < epochs {
             lr *= 0.5;
         }
     }
 
-    let (train_mae, _) = eval_dataset(&mlp, &train_data);
-    let (test_mae, test_hit_rate) = eval_dataset(&mlp, &test_data);
+    let full_grid = generate_full_grid();
+    let train_metrics = evaluate(&mlp, &train_data, false);
+    let test_metrics = evaluate(&mlp, &test_data, true);
+    let grid_metrics = evaluate(&mlp, &full_grid, test_metrics.misses == 0);
 
-    println!("Train MAE (degrees): {:.4}", train_mae);
-    println!("Test MAE (degrees): {:.4}", test_mae);
-    println!("Test 1x1 Box Hit Rate: {:.2}%", test_hit_rate);
+    print_scoreboard(
+        cfg,
+        mlp.param_count(),
+        &train_metrics,
+        &test_metrics,
+        &grid_metrics,
+        milestone_95,
+        milestone_99,
+    );
 }
 
 #[cfg(test)]
@@ -344,7 +575,7 @@ mod tests {
     #[test]
     fn test_numerical_gradient_check() {
         let mut rng = StdRng::seed_from_u64(0x2A);
-        let mut mlp = Mlp::new(&mut rng);
+        let mut mlp = Mlp::new(&mut rng, 0x10);
         // Non-zero initial biases to also test bias sensitivity cleanly.
         mlp.b1 = Matrix::from_vec(0x10, 1, (0..0x10).map(|i| (i as f64 - 7.5) * 0.05).collect());
         mlp.b2 = Matrix::from_vec(0x10, 1, (0..0x10).map(|i| (7.5 - i as f64) * 0.04).collect());
