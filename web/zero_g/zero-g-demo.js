@@ -81,11 +81,16 @@ TEMPLATE.innerHTML = `
   :host {
     display: block;
     width: 100%;
-    max-width: 560px;
-    margin: 0 auto;
+    max-width: 680px;
+    margin: 16px auto;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     box-sizing: border-box;
     -webkit-font-smoothing: antialiased;
+  }
+
+  :host([embed]) {
+    max-width: 100%;
+    margin: 0;
   }
 
   *, *::before, *::after {
@@ -93,10 +98,10 @@ TEMPLATE.innerHTML = `
   }
 
   .root {
-    --bg: #191724;
-    --surface: #1f1d2e;
-    --overlay: #26233a;
-    --border: #403d52;
+    --bg: #232136;
+    --surface: #2a273f;
+    --overlay: #393552;
+    --border: #44415a;
     --muted: #6e6a86;
     --subtle: #908caa;
     --text: #e0def4;
@@ -109,8 +114,8 @@ TEMPLATE.innerHTML = `
     --miss: #eb6f92;
     --miss-dim: rgba(235, 111, 146, 0.14);
     --ref-line: rgba(110, 106, 134, 0.45);
-    --grid: rgba(64, 61, 82, 0.55);
-    --grid-axis: #403d52;
+    --grid: rgba(68, 65, 90, 0.55);
+    --grid-axis: #44415a;
 
     background: var(--bg);
     color: var(--text);
@@ -122,28 +127,19 @@ TEMPLATE.innerHTML = `
     gap: 14px;
   }
 
-  .root[data-theme="light"] {
-    --bg: #faf4ed;
-    --surface: #fffaf3;
-    --overlay: #f2e9e1;
-    --border: #dfdad9;
-    --muted: #9893a5;
-    --subtle: #797593;
-    --text: #575279;
-    --accent: #286983;
-    --accent-fade: rgba(40, 105, 131, 0.08);
-    --gold: #ea9d34;
-    --hit: #56949f;
-    --hit-text: #286983;
-    --hit-dim: rgba(86, 148, 159, 0.14);
-    --miss: #b4637a;
-    --miss-dim: rgba(180, 99, 122, 0.14);
-    --ref-line: rgba(152, 147, 165, 0.45);
-    --grid: rgba(223, 218, 217, 0.75);
-    --grid-axis: #dfdad9;
+  :host([embed]) .root {
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 12px 16px;
+  }
+
+  .sidebar {
+    display: contents;
   }
 
   .toolbar {
+    order: 1;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -211,6 +207,7 @@ TEMPLATE.innerHTML = `
   }
 
   .canvas-wrap {
+    order: 2;
     position: relative;
     width: 100%;
     aspect-ratio: 1 / 1;
@@ -229,6 +226,7 @@ TEMPLATE.innerHTML = `
   }
 
   .footer {
+    order: 3;
     border-top: 1px solid var(--border);
     padding-top: 12px;
     display: flex;
@@ -250,6 +248,16 @@ TEMPLATE.innerHTML = `
     align-items: center;
     gap: 8px;
     white-space: nowrap;
+  }
+
+  .f-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .angles-label {
+    display: none;
   }
 
   .f-label {
@@ -327,62 +335,151 @@ TEMPLATE.innerHTML = `
   }
 
   .hint {
+    order: 4;
     font-size: 11px;
     color: var(--muted);
     text-align: center;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     padding-top: 2px;
   }
+
+  @media (min-width: 560px) {
+    .root {
+      display: grid;
+      grid-template-columns: minmax(0, 380px) minmax(215px, 1fr);
+      gap: 16px;
+      align-items: stretch;
+    }
+
+    .canvas-wrap {
+      order: 0;
+      grid-column: 1;
+      grid-row: 1;
+      max-width: 380px;
+      align-self: center;
+    }
+
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      grid-column: 2;
+      grid-row: 1;
+      min-width: 0;
+    }
+
+    .toolbar,
+    .footer,
+    .hint {
+      order: 0;
+    }
+
+    .footer {
+      border-top: 1px solid var(--border);
+      padding-top: 0;
+      gap: 0;
+    }
+
+    .footer-row1 {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 0;
+    }
+
+    .footer-group {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 9px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .angles-label {
+      display: block;
+      margin-bottom: 2px;
+    }
+
+    .footer-row2 {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 6px;
+      padding: 9px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .metric {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      width: 100%;
+    }
+
+    .sep {
+      display: none;
+    }
+
+    .hint {
+      margin-top: auto;
+      text-align: left;
+      padding-top: 4px;
+      line-height: 1.4;
+    }
+  }
 </style>
 
 <div class="root" part="root">
-  <div class="toolbar">
-    <div class="model-badge" aria-label="Active model">
-      <span class="model-dot" aria-hidden="true"></span>
-      <span data-field="model-label">SGD 16×16</span>
-    </div>
-    <div class="actions">
-      <button class="icon-btn" data-action="auto" data-active="true" title="Pause auto-fire" aria-label="Pause auto-fire">
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-          <rect x="3.5" y="2.5" width="3" height="11" rx="1"/>
-          <rect x="9.5" y="2.5" width="3" height="11" rx="1"/>
-        </svg>
-      </button>
-      <button class="icon-btn" data-action="reset" title="Reset score" aria-label="Reset score">
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M3.5 6.5A5 5 0 1 1 4.4 11.5"/>
-          <path d="M3.5 3v3.5H7"/>
-        </svg>
-      </button>
-    </div>
-  </div>
-
   <div class="canvas-wrap">
     <canvas></canvas>
   </div>
 
-  <div class="footer">
-    <div class="footer-row1">
-      <div class="footer-group">
-        <span class="f-label">Target</span>
-        <span class="f-val" data-field="target">(—, —)</span>
-        <span class="badge" data-field="badge" data-state="none">—</span>
+  <div class="sidebar">
+    <div class="toolbar">
+      <div class="model-badge" aria-label="Active model">
+        <span class="model-dot" aria-hidden="true"></span>
+        <span data-field="model-label">SGD 16×16</span>
       </div>
-      <div class="footer-group">
-        <span class="f-label">Score</span>
-        <span class="f-val" data-field="score">0 / 0</span>
+      <div class="actions">
+        <button class="icon-btn" data-action="auto" data-active="true" title="Pause auto-fire" aria-label="Pause auto-fire">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <rect x="3.5" y="2.5" width="3" height="11" rx="1"/>
+            <rect x="9.5" y="2.5" width="3" height="11" rx="1"/>
+          </svg>
+        </button>
+        <button class="icon-btn" data-action="reset" title="Reset score" aria-label="Reset score">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.5 6.5A5 5 0 1 1 4.4 11.5"/>
+            <path d="M3.5 3v3.5H7"/>
+          </svg>
+        </button>
       </div>
     </div>
-    <div class="footer-row2">
-      <span class="metric"><span class="m-label">TRUE</span><span class="m-val" data-field="true-deg">—°</span></span>
-      <span class="sep" aria-hidden="true">·</span>
-      <span class="metric"><span class="m-label">PRED</span><span class="m-val" data-field="pred-deg">—°</span></span>
-      <span class="sep" aria-hidden="true">·</span>
-      <span class="metric"><span class="m-label">Δ</span><span class="m-val" data-field="err-deg">—°</span></span>
-    </div>
-  </div>
 
-  <div class="hint">Click anywhere on the grid to aim &amp; fire</div>
+    <div class="footer">
+      <div class="footer-row1">
+        <div class="footer-group">
+          <span class="f-label">Target</span>
+          <span class="f-right">
+            <span class="f-val" data-field="target">(—, —)</span>
+            <span class="badge" data-field="badge" data-state="none">—</span>
+          </span>
+        </div>
+        <div class="footer-group">
+          <span class="f-label">Score</span>
+          <span class="f-val" data-field="score">0 / 0</span>
+        </div>
+      </div>
+      <div class="footer-row2">
+        <span class="f-label angles-label">Angles</span>
+        <span class="metric"><span class="m-label">TRUE</span><span class="m-val" data-field="true-deg">—°</span></span>
+        <span class="sep" aria-hidden="true">·</span>
+        <span class="metric"><span class="m-label">PRED</span><span class="m-val" data-field="pred-deg">—°</span></span>
+        <span class="sep" aria-hidden="true">·</span>
+        <span class="metric"><span class="m-label">Δ</span><span class="m-val" data-field="err-deg">—°</span></span>
+      </div>
+    </div>
+
+    <div class="hint">Click anywhere on the grid to aim &amp; fire</div>
+  </div>
 </div>
 `;
 

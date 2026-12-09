@@ -8,11 +8,12 @@
     html, body {
       margin: 0;
       padding: 0;
+      overflow-x: hidden;
       background: #faf4ed;
     }
     @media (prefers-color-scheme: dark) {
       html, body {
-        background: #191724;
+        background: #232136;
       }
     }
   </style>
@@ -25,10 +26,15 @@
     const params = new URLSearchParams(window.location.search);
     const demo = document.querySelector('zero-g-demo');
 
+    const isIframe = window.self !== window.top;
+    if (isIframe || params.get('embed') === '1') {
+      demo.setAttribute('embed', '');
+    }
+
     const theme = params.get('theme');
     if (theme === 'dark' || theme === 'light') {
       demo.setAttribute('theme', theme);
-      const bg = theme === 'dark' ? '#191724' : '#faf4ed';
+      const bg = theme === 'dark' ? '#232136' : '#faf4ed';
       document.documentElement.style.background = bg;
       document.body.style.background = bg;
     }
@@ -36,6 +42,18 @@
     const modelParam =
       params.get('model') || params.get('gd') || params.get('optimizer') || 'sgd';
     demo.setAttribute('model', modelParam);
+
+    if (isIframe) {
+      const postHeight = () => {
+        window.parent.postMessage(
+          { type: 'zero-g-resize', height: Math.ceil(document.body.scrollHeight) },
+          '*',
+        );
+      };
+      const ro = new ResizeObserver(postHeight);
+      ro.observe(document.body);
+      postHeight();
+    }
   </script>
 </body>
 </html>
