@@ -1,9 +1,14 @@
-name: Deploy zero_g_wasm to GitHub Pages
+name: Deploy GitHub Pages
 
 on:
   push:
-    branches:
-      - master
+    branches: ["master"]
+    paths:
+      - "web/**"
+      - "zero_g_wasm/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
@@ -19,28 +24,25 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
 
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@v0.4.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
 
       - name: Build zero_g_wasm
         run: wasm-pack build zero_g_wasm --target web --release --out-dir ../web/zero_g/pkg
 
-      - name: Prepare GitHub Pages artifact
-        run: rm -f web/zero_g/pkg/.gitignore && touch web/.nojekyll
+      - name: Clean pkg .gitignore
+        run: rm -f web/zero_g/pkg/.gitignore
 
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: web
 
@@ -51,6 +53,5 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+      - id: deployment
+        uses: actions/deploy-pages@v5
