@@ -645,6 +645,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero_g_wasm"
+version = "0.1.0"
+dependencies = [
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"

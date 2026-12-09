@@ -40,7 +40,7 @@ enum TanhMode {
     Pade,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct CliConfig {
     mode: OptimizerMode,
     hidden: usize,
@@ -48,6 +48,7 @@ struct CliConfig {
     lr_schedule: LrSchedule,
     loss_mode: LossMode,
     tanh_mode: TanhMode,
+    export_weights: Option<String>,
 }
 
 struct MissedTarget {
@@ -613,6 +614,7 @@ fn parse_args() -> CliConfig {
     let mut lr_schedule = LrSchedule::Step;
     let mut loss_mode = LossMode::Mse;
     let mut tanh_mode = TanhMode::Libm;
+    let mut export_weights: Option<String> = None;
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -694,9 +696,16 @@ fn parse_args() -> CliConfig {
                     }
                 };
             }
+            "--export-weights" => {
+                let Some(val) = args.next() else {
+                    eprintln!("Missing value for --export-weights <path>.");
+                    std::process::exit(1);
+                };
+                export_weights = Some(val);
+            }
             other => {
                 eprintln!(
-                    "Unknown argument: {}. Use --adam, --sgd, --hidden <usize>, --epochs <usize>, --lr-schedule <step|cosine>, --loss <mse|dist-mse|floored-dist-mse>, or --tanh <libm|pade>.",
+                    "Unknown argument: {}. Use --adam, --sgd, --hidden <usize>, --epochs <usize>, --lr-schedule <step|cosine>, --loss <mse|dist-mse|floored-dist-mse>, --tanh <libm|pade>, or --export-weights <path>.",
                     other
                 );
                 std::process::exit(1);
@@ -704,7 +713,7 @@ fn parse_args() -> CliConfig {
         }
     }
 
-    CliConfig { mode, hidden, epochs, lr_schedule, loss_mode, tanh_mode }
+    CliConfig { mode, hidden, epochs, lr_schedule, loss_mode, tanh_mode, export_weights }
 }
 
 fn format_milestone(epoch: Option<usize>) -> String {
@@ -728,7 +737,7 @@ fn print_missed_table(targets: &[MissedTarget], limit: usize) {
 }
 
 fn print_scoreboard(
-    cfg: CliConfig,
+    cfg: &CliConfig,
     param_count: usize,
     train_metrics: &EvalMetrics,
     test_metrics: &EvalMetrics,
@@ -884,7 +893,7 @@ fn main() {
     let final_eval_time = final_eval_start.elapsed();
 
     print_scoreboard(
-        cfg,
+        &cfg,
         mlp.param_count(),
         &train_metrics,
         &test_metrics,
@@ -904,6 +913,54 @@ fn main() {
     println!("Milestone eval time: {:.4}s", milestone_eval_time.as_secs_f64());
     println!("Final eval time:     {:.4}s", final_eval_time.as_secs_f64());
     println!("Total wall time:     {:.4}s", total_wall_time.as_secs_f64());
+
+    if let Some(ref path) = cfg.export_weights {
+        if let Err(err) = export_weights(path, &mlp, cfg.hidden, cfg.tanh_mode) {
+            eprintln!("Failed to export weights to '{}': {}", path, err);
+            std::process::exit(1);
+        }
+        println!("Exported weights to: {}", path);
+    }
+}
+
+fn write_f64_array<W: std::io::Write>(
+    w: &mut W,
+    name: &str,
+    values: &[f64],
+) -> std::io::Result<()> {
+    writeln!(w, "pub const {}: [f64; {}] = [", name, values.len())?;
+    for chunk in values.chunks(4) {
+        write!(w, "   ")?;
+        for &v in chunk {
+            write!(w, " {:?},", v)?;
+        }
+        writeln!(w)?;
+    }
+    writeln!(w, "];")
+}
+
+fn export_weights(
+    path: &str,
+    mlp: &Mlp,
+    hidden: usize,
+    tanh_mode: TanhMode,
+) -> std::io::Result<()> {
+    use std::io::BufWriter;
+    use std::io::Write;
+
+    let file = std::fs::File::create(path)?;
+    let mut w = BufWriter::new(file);
+    let use_pade = tanh_mode == TanhMode::Pade;
+
+    writeln!(w, "pub const HIDDEN: usize = {};", hidden)?;
+    writeln!(w, "pub const USE_PADE: bool = {};", use_pade)?;
+    write_f64_array(&mut w, "W1", &mlp.w1.data)?;
+    write_f64_array(&mut w, "B1", &mlp.b1.data)?;
+    write_f64_array(&mut w, "W2", &mlp.w2.data)?;
+    write_f64_array(&mut w, "B2", &mlp.b2.data)?;
+    write_f64_array(&mut w, "W3", &mlp.w3.data)?;
+    writeln!(w, "pub const B3: f64 = {:?};", mlp.b3.data[0])?;
+    w.flush()
 }
 
 #[cfg(test)]
