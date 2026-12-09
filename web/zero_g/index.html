@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Zero-G Neural Aiming Demo</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #faf4ed;
+    }
+    @media (prefers-color-scheme: dark) {
+      html, body {
+        background: #191724;
+      }
+    }
+  </style>
+</head>
+<body>
+  <zero-g-demo></zero-g-demo>
+  <script type="module">
+    import './zero-g-demo.js';
+
+    const params = new URLSearchParams(window.location.search);
+    const demo = document.querySelector('zero-g-demo');
+
+    const theme = params.get('theme');
+    if (theme === 'dark' || theme === 'light') {
+      demo.setAttribute('theme', theme);
+      const bg = theme === 'dark' ? '#191724' : '#faf4ed';
+      document.documentElement.style.background = bg;
+      document.body.style.background = bg;
+    }
+
+    const modelParam =
+      params.get('model') || params.get('gd') || params.get('optimizer') || 'sgd';
+    demo.setAttribute('model', modelParam);
+  </script>
+</body>
+</html>
