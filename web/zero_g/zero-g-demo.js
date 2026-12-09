@@ -134,6 +134,28 @@ TEMPLATE.innerHTML = `
     padding: 12px 16px;
   }
 
+  :host([theme="light"]) .root,
+  .root[data-theme="light"] {
+    --bg: #faf4ed;
+    --surface: #fffaf3;
+    --overlay: #f2e9e1;
+    --border: #dfdad9;
+    --muted: #9893a5;
+    --subtle: #797593;
+    --text: #575279;
+    --accent: #286983;
+    --accent-fade: rgba(40, 105, 131, 0.08);
+    --gold: #ea9d34;
+    --hit: #56949f;
+    --hit-text: #286983;
+    --hit-dim: rgba(86, 148, 159, 0.14);
+    --miss: #b4637a;
+    --miss-dim: rgba(180, 99, 122, 0.14);
+    --ref-line: rgba(152, 147, 165, 0.45);
+    --grid: rgba(223, 218, 217, 0.75);
+    --grid-axis: #dfdad9;
+  }
+
   .sidebar {
     display: contents;
   }
@@ -589,15 +611,15 @@ export class ZeroGDemo extends HTMLElement {
     }
   }
 
+  resolvedTheme() {
+    const attr = (this.getAttribute('theme') || '').trim().toLowerCase();
+    if (attr === 'light' || attr === 'dawn') return 'light';
+    if (attr === 'dark' || attr === 'moon') return 'dark';
+    return this._mediaQuery.matches ? 'dark' : 'light';
+  }
+
   _syncTheme() {
-    const attr = this.getAttribute('theme');
-    const theme =
-      attr === 'dark' || attr === 'light'
-        ? attr
-        : this._mediaQuery.matches
-          ? 'dark'
-          : 'light';
-    this._root.dataset.theme = theme;
+    this._root.dataset.theme = this.resolvedTheme();
     this._draw();
   }
 

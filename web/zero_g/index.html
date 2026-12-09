@@ -31,8 +31,14 @@
       demo.setAttribute('embed', '');
     }
 
-    const theme = params.get('theme');
-    if (theme === 'dark' || theme === 'light') {
+    const rawTheme = (params.get('theme') || '').trim().toLowerCase();
+    const theme =
+      rawTheme === 'light' || rawTheme === 'dawn'
+        ? 'light'
+        : rawTheme === 'dark' || rawTheme === 'moon'
+          ? 'dark'
+          : null;
+    if (theme) {
       demo.setAttribute('theme', theme);
       const bg = theme === 'dark' ? '#232136' : '#faf4ed';
       document.documentElement.style.background = bg;
